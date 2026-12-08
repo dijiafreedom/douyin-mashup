@@ -48,11 +48,23 @@ small{color:#888}
 <p class="sub">贴视频链接 → 去水印下载 → 切 2 秒碎片 → 固定开头 + 拼接 → 14~20 秒竖屏成品</p>
 <form id="f">
 <label>视频链接（每行一条，抖音 / 快手 / 小红书 / 视频号）</label>
-<textarea name="urls" placeholder="https://v.douyin.com/xxxx/&#10;https://www.xiaohongshu.com/explore/xxx"></textarea>
+<textarea name="urls" id="urls" placeholder="https://v.douyin.com/xxxx/&#10;https://www.xiaohongshu.com/explore/xxx"></textarea>
+<div id="chips" style="margin-top:8px;display:flex;flex-direction:column;gap:6px"></div>
+<small>粘贴后下面会逐条显示成卡片：每条一个框，带编号和平台，数一下卡片数就知道贴了几条，不会糊成一团；空格、逗号、分号隔开也认。</small>
 <div class="row">
 <div><label>目标时长（秒）</label><input type="number" name="target" value="18" min="14" max="20" step="1"></div>
 <div><label>碎片时长（秒）</label><input type="number" name="clip" value="2" min="0.5" max="5" step="0.5"></div>
 <div><label>选片方式</label><select name="order"><option value="smart" selected>AI 接龙（推荐）</option><option value="sequential">按顺序硬切</option></select></div>
+</div>
+<label>去字幕（拼的时候就去，不用事后修）</label>
+<select name="remove_subtitles">
+<option value="crop" selected>裁掉底部字幕（推荐，字幕彻底没了）</option>
+<option value="blur">底部字幕打码（画面全保留，留一条模糊带）</option>
+<option value="none">不处理，保留原字幕</option>
+</select>
+<small>默认裁掉底部 13%（口播字幕一般在那）；字幕很高就改下面比例。注意：产品/价格如果正好在底部，会被一起裁掉，那种就选打码。</small>
+<div class="row">
+<div><label>字幕区高度占比</label><input type="number" name="subtitle_ratio" value="0.13" min="0.05" max="0.3" step="0.01"></div>
 </div>
 <label><input type="checkbox" name="keep_audio" value="1" style="width:auto"> 保留原声（默认不保留，成品无音轨）</label>
 <label>开头视频（可选，不传就用第一个源视频的前 2 秒）</label>
@@ -62,6 +74,17 @@ small{color:#888}
 <div id="status"></div>
 <script>
 const f=document.getElementById('f'),st=document.getElementById('status'),go=document.getElementById('go');
+const urlsEl=document.getElementById('urls'),chipsEl=document.getElementById('chips');
+function plat(u){if(u.includes('douyin'))return '抖音';if(u.includes('kuaishou'))return '快手';if(u.includes('xiaohongshu'))return '小红书';if(u.includes('weixin')||u.includes('channels'))return '视频号';return '未知平台';}
+function renderChips(){
+  const parts=(urlsEl.value||'').split(/[\\s,;，；|]+/).filter(s=>s.trim());
+  if(!parts.length){chipsEl.innerHTML='';return;}
+  chipsEl.innerHTML='<div style="color:#999;font-size:13px">已识别 '+parts.length+' 条：</div>'+parts.map((u,i)=>{
+    const ok=u.startsWith('http');
+    return '<div style="background:#222;border:1px solid '+(ok?'#444':'#f87171')+';border-radius:8px;padding:8px 10px;font-size:13px;word-break:break-all"><b style="color:#fe2c55">'+(i+1)+' · '+plat(u)+'</b><br>'+u+(ok?'':'<br><span style="color:#f87171">这条不是链接，检查一下</span>')+'</div>';
+  }).join('');
+}
+urlsEl.addEventListener('input',renderChips); urlsEl.addEventListener('paste',()=>setTimeout(renderChips,50));
 f.addEventListener('submit',async e=>{
   e.preventDefault(); go.disabled=true; go.textContent='生成中…';
   st.innerHTML='正在下载链接…';
@@ -82,7 +105,8 @@ f.addEventListener('submit',async e=>{
 """
 
 
-def run_job(job_id, urls, target, clip, order, keep_audio, intro_path):
+def run_job(job_id, urls, target, clip, order, keep_audio, intro_path,
+            subtitle_mode="crop", subtitle_ratio=0.13):
     """后台跑：下载 -> 混剪 -> 写状态。"""
     log = []
     JOBS[job_id] = {"done": False, "log": "", "output": None, "failed": []}
@@ -109,7 +133,9 @@ def run_job(job_id, urls, target, clip, order, keep_audio, intro_path):
         out_name = f"final_{job_id[:8]}.mp4"
         report = build_mashup(files, OUT_DIR / out_name, clip_len=clip,
                               target=target, order=order,
-                              keep_audio=keep_audio, intro=intro_path)
+                              keep_audio=keep_audio, intro=intro_path,
+                              subtitle_mode=subtitle_mode,
+                              subtitle_ratio=subtitle_ratio)
         o = report["output"]
         say(f"✓ 成品：{o['duration']}s · {o['resolution']} · "
             f"{o['size_kb']} KB · {len(report['clips_used'])} 个碎片"
@@ -160,8 +186,10 @@ class Handler(BaseHTTPRequestHandler):
         form = cgi.FieldStorage(self.rfile, self.headers,
                                 environ={"REQUEST_METHOD": "POST",
                                          "CONTENT_TYPE": self.headers.get("Content-Type")})
-        urls = [l.strip() for l in (form.getvalue("urls") or "").splitlines()
-                if l.strip()]
+        import re as _re
+        # 手机上贴进来的链接经常糊成一行：按空白/逗号/分号/竖线都切分
+        urls = [t.strip() for t in _re.split(r"[\s,;，；|]+", form.getvalue("urls") or "")
+                if t.strip().startswith("http")]
         if not urls:
             self._send(200, json.dumps({"error": "先贴至少一条视频链接"},
                                        ensure_ascii=False), "application/json")
@@ -169,11 +197,15 @@ class Handler(BaseHTTPRequestHandler):
         try:
             target = float(form.getvalue("target") or 18)
             clip = float(form.getvalue("clip") or 2)
+            subtitle_ratio = float(form.getvalue("subtitle_ratio") or 0.13)
         except ValueError:
             self._send(200, json.dumps({"error": "时长填数字"},
                                        ensure_ascii=False), "application/json")
             return
         order = form.getvalue("order") or "smart"
+        subtitle_mode = form.getvalue("remove_subtitles") or "crop"
+        if subtitle_mode not in ("crop", "blur", "none"):
+            subtitle_mode = "crop"
         keep_audio = bool(form.getvalue("keep_audio"))
         intro_path = None
         item = form["intro"] if "intro" in form else None
@@ -184,7 +216,8 @@ class Handler(BaseHTTPRequestHandler):
                 f.write(item.file.read())
         job_id = uuid.uuid4().hex
         threading.Thread(target=run_job, args=(job_id, urls, target, clip,
-                                               order, keep_audio, intro_path),
+                                               order, keep_audio, intro_path,
+                                               subtitle_mode, subtitle_ratio),
                          daemon=True).start()
         self._send(200, json.dumps({"job": job_id}, ensure_ascii=False),
                    "application/json")
