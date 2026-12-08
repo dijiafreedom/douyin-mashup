@@ -478,8 +478,10 @@ def main():
     failed_downloads = []
     if args.urls:
         from download import download_all
-        urls = [l.strip() for l in Path(args.urls).read_text(encoding="utf-8").splitlines()
-                if l.strip() and not l.strip().startswith("#")]
+        # 按任意空白切分：链接可以一行一个，也可以用空格隔开贴在一行
+        import re as _re
+        urls = [t for t in _re.split(r"\s+", Path(args.urls).read_text(encoding="utf-8"))
+                if t.strip() and t.strip().startswith("http") and not t.strip().startswith("#")]
         print(f"下载 {len(urls)} 条链接…")
         ok_list, fail_list = download_all(urls, "downloads", cookies=args.cookies)
         files += [r["file"] for r in ok_list]
