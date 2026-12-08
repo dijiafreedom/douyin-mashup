@@ -91,9 +91,8 @@ jobs:
         env:
           LINKS: ${{ inputs.links }}
         run: |
-          printf '%s\n' "$LINKS" > urls.txt
-          grep -v '^#' urls.txt | grep -v '^[[:space:]]*$' > urls_clean.txt || true
-          mv urls_clean.txt urls.txt
+          # 链接可以一行一个，也可以空格隔开贴在一行：统一按空白切成一行一个
+          printf '%s\n' "$LINKS" | tr -s '[:space:]' '\n' | grep '^http' > urls.txt || true
           echo "收到 $(wc -l < urls.txt) 条链接："
           cat urls.txt
 
