@@ -35,6 +35,11 @@ on:
           - crop
           - blur
           - none
+      count:
+        description: '一次出几条成片（1~10，默认 3）：同一批素材，特征只提一次，每条用不同组合拼，出 final_1、final_2……'
+        required: false
+        default: '3'
+        type: string
       target:
         description: '目标时长（秒，14~20，默认 18）'
         required: false
@@ -77,7 +82,7 @@ concurrency:
 jobs:
   mashup:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -132,28 +137,45 @@ jobs:
             --target "${{ inputs.target }}" \
             --order "${{ inputs.order }}" \
             --remove-subtitles "${{ inputs.remove_subtitles }}" \
+            --count "${{ inputs.count }}" \
             $INTRO_ARG $AUDIO_ARG
           rc=$?
           set -e
           # mashup.py 退出码 2 = 成品出了，但有链接下载失败（已记在报告里）；
           # 只有成品文件真的没出来才算失败。
           if [ $rc -eq 2 ]; then
-            echo "::warning::有链接下载失败，成品已出，详见 output/final.report.json"
+            echo "::warning::有链接下载失败，成品已出，详见 output/*.report.json"
           elif [ $rc -ne 0 ]; then
             echo "::error::混剪失败（退出码 $rc）"
             exit $rc
           fi
-          test -f output/final.mp4 || { echo "::error::没有生成 output/final.mp4"; exit 1; }
+          # count=1 出 final.mp4，count>1 出 final_1.mp4、final_2.mp4……
+          ls output/final*.mp4 || { echo "::error::没有生成成品 mp4"; exit 1; }
           ls -lh output/
 
       - name: Write job summary
         if: always()
         run: |
-          if [ -f output/final.report.json ]; then
+          if ls output/final*.report.json >/dev/null 2>&1; then
             echo "收到的链接（逐条编号）："; nl -w2 -s'. ' urls.txt >> "$GITHUB_STEP_SUMMARY" || true
-            python3 -c "import json; r=json.load(open('output/final.report.json')); print(f\"成品：{r['output']['file']}（{r['output']['duration']}s，{r['output']['resolution']}，{r['output']['size_kb']} KB），{len(r['clips_used'])} 个碎片\" + ('，复用了 ' + str(r['reused']) + ' 轮' if r.get('reused') else '')); print('去字幕：', r.get('subtitles', {}).get('mode'), r.get('subtitles', {}).get('note', '')); [print('失败链接：', f['url'], f['error']) for f in r.get('failed_downloads', [])]" >> "$GITHUB_STEP_SUMMARY"
+            python3 << 'PY' >> "$GITHUB_STEP_SUMMARY"
+            import json, glob
+            for f in sorted(glob.glob('output/final*.report.json')):
+                r = json.load(open(f))
+                o = r['output']
+                line = f"成品：{o['file']}（{o['duration']}s，{o['resolution']}，{o['size_kb']} KB），{len(r['clips_used'])} 个碎片"
+                if r.get('reused'):
+                    line += f"，复用了 {r['reused']} 轮"
+                if 'overlap_with_previous' in r:
+                    ov = r['overlap_with_previous']
+                    line += f"，和前面条重合 {ov['shared_clips']}/{ov['total_clips']} 片"
+                print(line)
+                print('去字幕：', r.get('subtitles', {}).get('mode'))
+                for x in r.get('failed_downloads', []):
+                    print('失败链接：', x['url'], x['error'])
+            PY
           else
-            echo "没有生成 output/final.report.json，混剪步骤失败。" >> "$GITHUB_STEP_SUMMARY"
+            echo "没有生成 output/final*.report.json，混剪步骤失败。" >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Upload video
