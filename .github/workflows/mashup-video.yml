@@ -156,29 +156,14 @@ jobs:
       - name: Write job summary
         if: always()
         run: |
-          if ls output/final*.report.json >/dev/null 2>&1; then
-            echo "收到的链接（逐条编号）："; nl -w2 -s'. ' urls.txt >> "$GITHUB_STEP_SUMMARY" || true
-            python3 << 'PY' >> "$GITHUB_STEP_SUMMARY"
-            import json, glob
-            for f in sorted(glob.glob('output/final*.report.json')):
-                r = json.load(open(f))
-                o = r['output']
-                line = f"成品：{o['file']}（{o['duration']}s，{o['resolution']}，{o['size_kb']} KB），{len(r['clips_used'])} 个碎片"
-                if r.get('reused'):
-                    line += f"，复用了 {r['reused']} 轮"
-                if 'overlap_with_previous' in r:
-                    ov = r['overlap_with_previous']
-                    line += f"，和前面条重合 {ov['shared_clips']}/{ov['total_clips']} 片"
-                print(line)
-                print('去字幕：', r.get('subtitles', {}).get('mode'))
-                for x in r.get('failed_downloads', []):
-                    print('失败链接：', x['url'], x['error'])
-            PY
-          else
-            echo "没有生成 output/final*.report.json，混剪步骤失败。" >> "$GITHUB_STEP_SUMMARY"
-          fi
+          # 注意：这里不要用 python3 << 'PY' heredoc——结束标记 PY 一缩进
+          # bash 就认不出来，整个步骤会报 here-document delimited by
+          # end-of-file，直接失败还连累上传被跳过（2026-12-08 两次运行
+          # 就是这么失败的，混剪本身其实成功了）。改成调 summary.py。
+          python3 summary.py || echo "写 Summary 失败，但不影响上传成品" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload video
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: mashup-${{ github.run_number }}
