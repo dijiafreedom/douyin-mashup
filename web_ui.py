@@ -7,7 +7,9 @@
 页面功能：
 - 链接框：一次贴多条（每行一条），抖音/快手/小红书/视频号都行
 - 选项：目标时长（14~20 秒，默认 18）、碎片时长（默认 2 秒）、
-  顺序 / 随机、开头视频（可选上传一个 mp4，不传就用第一个源视频前 2 秒）
+  AI 接龙（默认，按画面相似度接片 + 0.3 秒交叉淡化）/ 顺序硬切、
+  开头视频（可选上传一个 mp4，不传就用第一个源视频前 2 秒）；
+  默认输出无原声，勾选“保留原声”才留原声
 - 点“生成”后后台跑流水线，页面轮询进度；完成显示成品下载链接、
   时长/分辨率/碎片数；下载失败的链接逐条列出来。
 """
@@ -50,8 +52,9 @@ small{color:#888}
 <div class="row">
 <div><label>目标时长（秒）</label><input type="number" name="target" value="18" min="14" max="20" step="1"></div>
 <div><label>碎片时长（秒）</label><input type="number" name="clip" value="2" min="0.5" max="5" step="0.5"></div>
-<div><label>碎片顺序</label><select name="order"><option value="sequential">按顺序</option><option value="shuffle">随机</option></select></div>
+<div><label>选片方式</label><select name="order"><option value="smart" selected>AI 接龙（推荐）</option><option value="sequential">按顺序硬切</option></select></div>
 </div>
+<label><input type="checkbox" name="keep_audio" value="1" style="width:auto"> 保留原声（默认不保留，成品无音轨）</label>
 <label>开头视频（可选，不传就用第一个源视频的前 2 秒）</label>
 <input type="file" name="intro" accept="video/*">
 <button type="submit" id="go">开始生成</button>
@@ -79,7 +82,7 @@ f.addEventListener('submit',async e=>{
 """
 
 
-def run_job(job_id, urls, target, clip, order, intro_path):
+def run_job(job_id, urls, target, clip, order, keep_audio, intro_path):
     """后台跑：下载 -> 混剪 -> 写状态。"""
     log = []
     JOBS[job_id] = {"done": False, "log": "", "output": None, "failed": []}
@@ -106,7 +109,7 @@ def run_job(job_id, urls, target, clip, order, intro_path):
         out_name = f"final_{job_id[:8]}.mp4"
         report = build_mashup(files, OUT_DIR / out_name, clip_len=clip,
                               target=target, order=order,
-                              intro=intro_path)
+                              keep_audio=keep_audio, intro=intro_path)
         o = report["output"]
         say(f"✓ 成品：{o['duration']}s · {o['resolution']} · "
             f"{o['size_kb']} KB · {len(report['clips_used'])} 个碎片"
@@ -170,7 +173,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps({"error": "时长填数字"},
                                        ensure_ascii=False), "application/json")
             return
-        order = form.getvalue("order") or "sequential"
+        order = form.getvalue("order") or "smart"
+        keep_audio = bool(form.getvalue("keep_audio"))
         intro_path = None
         item = form["intro"] if "intro" in form else None
         if item is not None and getattr(item, "filename", None):
@@ -180,7 +184,7 @@ class Handler(BaseHTTPRequestHandler):
                 f.write(item.file.read())
         job_id = uuid.uuid4().hex
         threading.Thread(target=run_job, args=(job_id, urls, target, clip,
-                                               order, intro_path),
+                                               order, keep_audio, intro_path),
                          daemon=True).start()
         self._send(200, json.dumps({"job": job_id}, ensure_ascii=False),
                    "application/json")

@@ -1,3 +1,6 @@
 requests>=2.28
+# AI 接龙选片用的轻量特征（HSV 直方图 + 亮度 + 运动量）
+Pillow>=10.0
+numpy>=1.24
 # yt-dlp 只是备选（--fallback-ytdlp 时才用），不装也不影响主流程
 # yt-dlp>=2024.1

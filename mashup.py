@@ -1,30 +1,45 @@
 #!/usr/bin/env python3
-"""douyin-mashup 混剪核心：视频 -> 2 秒碎片 -> 固定开头 + 碎片 -> 14~20 秒竖屏成品.
+"""douyin-mashup 混剪核心：视频 -> 2 秒碎片 -> AI 接龙选片 + 交叉淡化 -> 14~20 秒竖屏成品.
 
 流水线：
-  1. 每个源视频按 clip 秒切成碎片（默认 2 秒），每片单独重编码
-     统一成 1080x1920、30fps、H.264 + AAC，方便无缝拼接；
-     不足 1 片（尾巴 < 0.5 秒）直接丢掉。
+  1. 每个源视频按 clip 秒列出碎片（默认 2 秒），每片提画面特征；
+     选中后才切那片、单独重编码统一成 1080x1920、30fps、H.264，
+     方便无缝拼接；不足 1 片（尾巴 < 0.5 秒）直接丢掉。
+     先提特征后切，196 秒长视频也不用全切 98 片，省时间。
   2. 开头固定 2 秒：默认取第一个源视频的前 2 秒；也可以 --intro
      指定一个开头视频文件（取它的前 clip 秒），或 --intro-file
      指定一段现成剪好的开头 mp4（整段直接用）。
-  3. 按顺序（默认）或随机（--order shuffle）拼碎片，凑满目标时长
-     （默认 18 秒，可配 14~20 秒）。素材不够时循环复用碎片，
-     并在报告里写明复用了几片。
-  4. 输出 1080x1920 mp4 + 一份剪辑报告 JSON（用了哪些源、哪些碎片、
-     复用情况、失败情况）。
+  3. 选片（默认 --order smart，AI 辅助接龙）：每个 2 秒碎片提轻量
+     特征（首尾帧 HSV 颜色直方图 + 亮度 + 运动量），贪心接龙——
+     下一个碎片选和上一个碎片尾帧最“接得上”的（画面相似、亮度
+     接近、运动量不跳变），同时保证每个源都出镜、同一个源不连续
+     出超过 2 片。也可以 --order sequential（老行为，按顺序取片，
+     硬切）。素材不够时循环复用碎片，并在报告里写明复用了几片。
+  4. 交界处加过渡（smart 才有）：相邻碎片 0.3 秒交叉淡化（xfade），
+     代替硬切；默认输出没有原声音轨（用户说声音无所谓），
+     --keep-audio 可保留原声。
+  5. 输出 1080x1920 mp4 + 一份剪辑报告 JSON（用了哪些源、哪些碎片、
+     每步为什么选这片、复用情况、失败情况）。
 
-依赖：只有 ffmpeg / ffprobe（ai-video-auto 同款思路，
+特征说明（诚实写进报告）：用的是轻量画面特征，不是理解语义的
+剪辑师。CLIP 这类视觉 embedding 没装（要装 torch，太重），
+实际用的是 HSV 直方图 + 亮度 + 运动量。接得上的是颜色亮度，
+不是剧情和口播。
+
+依赖：只有 ffmpeg / ffprobe + PIL + numpy（ai-video-auto 同款思路，
 make_video.py 的 probe_duration / scale-pad 做法）。
 
 用法：
     python3 mashup.py --files a.mp4 b.mp4 --output output/final.mp4
-    python3 mashup.py --files a.mp4 b.mp4 --target 20 --clip 2 --order shuffle
+    python3 mashup.py --files a.mp4 b.mp4 --target 20 --clip 2
+    python3 mashup.py --files a.mp4 b.mp4 --order sequential  # 老行为：按顺序取片，硬切
     python3 mashup.py --files a.mp4 b.mp4 --intro intro.mp4 --output output/final.mp4
+    python3 mashup.py --files a.mp4 b.mp4 --keep-audio  # 保留原声
     python3 mashup.py --urls urls.txt --output output/final.mp4   # 先下载再混剪
-    python3 mashup.py --files a.mp4 --target 14 --no-audio
+    python3 mashup.py --files a.mp4 --target 14
 """
 import argparse
+import io
 import json
 import math
 import random
@@ -38,6 +53,11 @@ FPS = 30
 DEFAULT_CLIP = 2.0
 DEFAULT_TARGET = 18.0
 MIN_TARGET, MAX_TARGET = 14.0, 20.0
+DEFAULT_FADE = 0.3
+MAX_SAME_SOURCE_RUN = 2  # 同一个源连续出片上限
+
+FEATURE_DESC = ("lightweight: HSV histogram(8x4x4) + brightness + motion; "
+                "CLIP not installed, no semantic understanding")
 
 
 # ---------------------------------------------------------------- ffprobe / ffmpeg
@@ -74,7 +94,8 @@ def cut_clip(src, start, duration, dest, with_audio=True):
     """从 src 的 start 处切 duration 秒，统一重编码成竖屏 1080x1920。
 
     scale+pad 保证任意横/竖源都填满竖屏（不拉伸变形，多余裁掉）；
-    音频有就保留，没有就补一条静音 AAC，保证拼接不断。
+    默认不要原声（-an）；--keep-audio 时有音频就保留，没有就补一条
+    静音 AAC，保证拼接不断。
     """
     vf = (f"scale={W}:{H}:force_original_aspect_ratio=increase,"
           f"crop={W}:{H},setsar=1,fps={FPS}")
@@ -85,13 +106,19 @@ def cut_clip(src, start, duration, dest, with_audio=True):
                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
                "-shortest", str(dest)]
-    else:
+    elif with_audio:
         cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}",
                "-i", str(src), "-t", f"{duration:.3f}",
                "-vf", vf, "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
                "-shortest", str(dest)]
+    else:
+        cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}",
+               "-i", str(src), "-t", f"{duration:.3f}",
+               "-vf", vf, "-an",
+               "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+               "-pix_fmt", "yuv420p", str(dest)]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     if proc.returncode != 0 or not Path(dest).exists():
         raise RuntimeError(f"切碎片失败 {src}@{start:.1f}s："
@@ -99,7 +126,7 @@ def cut_clip(src, start, duration, dest, with_audio=True):
 
 
 def concat_clips(clips, dest):
-    """concat demuxer 拼接（所有片已统一编码参数，直接流复制）。"""
+    """concat demuxer 拼接（所有片已统一编码参数，直接流复制）。用于 sequential 硬切。"""
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
         for c in clips:
             f.write(f"file '{Path(c).resolve()}'\n")
@@ -115,17 +142,138 @@ def concat_clips(clips, dest):
         Path(list_file).unlink(missing_ok=True)
 
 
+def xfade_concat(clips, dest, clip_len, fade, keep_audio=False):
+    """xfade 交叉淡化拼接：相邻碎片重叠 fade 秒淡入淡出。
+
+    n 片、每片 clip_len 秒、淡化 fade 秒，成品时长 = n*clip_len - (n-1)*fade。
+    keep_audio 时音频也用 acrossfade 同样淡化；否则只拼视频。
+    """
+    n = len(clips)
+    if n == 1:
+        proc = subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", str(clips[0]),
+             "-c", "copy", str(dest)],
+            capture_output=True, text=True, timeout=120)
+        if proc.returncode != 0:
+            raise RuntimeError(f"单片输出失败：{(proc.stderr or '').strip()}")
+        return
+    cmd = ["ffmpeg", "-y", "-v", "error"]
+    for c in clips:
+        cmd += ["-i", str(c)]
+    step = clip_len - fade
+    parts, vlabel = [], "0:v"
+    for k in range(1, n):
+        out = f"x{k}"
+        parts.append(f"[{vlabel}][{k}:v]xfade=transition=fade:duration={fade}:"
+                     f"offset={k * step:.3f}[{out}]")
+        vlabel = out
+    if keep_audio:
+        alabel = "0:a"
+        for k in range(1, n):
+            out = f"a{k}"
+            parts.append(f"[{alabel}][{k}:a]acrossfade=d={fade}[{out}]")
+            alabel = out
+        cmd += ["-filter_complex", ";".join(parts),
+                "-map", f"[{vlabel}]", "-map", f"[{alabel}]",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+                str(dest)]
+    else:
+        cmd += ["-filter_complex", ";".join(parts),
+                "-map", f"[{vlabel}]", "-an",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                "-pix_fmt", "yuv420p", str(dest)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    if proc.returncode != 0 or not Path(dest).exists():
+        raise RuntimeError(f"xfade 拼接失败：{(proc.stderr or '').strip().splitlines()[-3:]}")
+
+
+# ---------------------------------------------------------------- 轻量画面特征
+
+
+def _grab_frame(src, t, w=160, h=90):
+    """取 src 在 t 秒处的一帧，返回 PIL 灰度图 + HSV 数组，失败返回 (None, None)。"""
+    try:
+        from PIL import Image
+        import numpy as np
+        out = subprocess.run(
+            ["ffmpeg", "-v", "error", "-ss", f"{t:.3f}", "-i", str(src),
+             "-frames:v", "1", "-vf", f"scale={w}:{h}",
+             "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
+            capture_output=True, timeout=30)
+        if not out.stdout:
+            return None, None
+        img = Image.open(io.BytesIO(out.stdout)).convert("RGB")
+        gray = np.asarray(img.convert("L"), dtype=float)
+        hsv = np.asarray(img.convert("HSV"), dtype=float)
+        return gray, hsv
+    except Exception:
+        return None, None
+
+
+def clip_features(src, start, clip_len):
+    """一个碎片的特征：首帧直方图/亮度、尾帧直方图/亮度、片内运动量。
+
+    返回 None 表示取帧失败（该片仍可参与 sequential，不参与 smart 选片打分，
+    打分时按平均分处理）。
+    """
+    import numpy as np
+    g0, hsv0 = _grab_frame(src, start + 0.1)
+    g1, hsv1 = _grab_frame(src, start + clip_len - 0.15)
+    if g0 is None or g1 is None or hsv0 is None or hsv1 is None:
+        return None
+
+    def hist(hsv):
+        h, _ = np.histogramdd(hsv.reshape(-1, 3), bins=(8, 4, 4),
+                              range=((0, 256), (0, 256), (0, 256)))
+        h = h.flatten().astype(float)
+        return h / (h.sum() or 1)
+
+    return {"start_hist": hist(hsv0), "start_bright": float(hsv0[..., 2].mean()),
+            "end_hist": hist(hsv1), "end_bright": float(hsv1[..., 2].mean()),
+            "motion": float(np.abs(g0 - g1).mean())}
+
+
+def _hist_corr(a, b):
+    import numpy as np
+    if a.std() == 0 or b.std() == 0:
+        return 1.0 if float(np.abs(a - b).max()) < 1e-9 else 0.0
+    c = float(np.corrcoef(a, b)[0, 1])
+    return max(-1.0, min(1.0, c))
+
+
+def similarity(prev_feat, cand_feat):
+    """上一个碎片尾帧 vs 候选碎片首帧：返回 (总分, 直方图相关, 亮度差)。
+
+    总分 = 0.6 * 直方图相关归一 + 0.25 * 亮度接近 + 0.15 * 运动量接近。
+    特征缺失时给 0.5 中性分。
+    """
+    if prev_feat is None or cand_feat is None:
+        return 0.5, None, None
+    corr = _hist_corr(prev_feat["end_hist"], cand_feat["start_hist"])
+    hist_score = (corr + 1.0) / 2.0
+    bright_diff = abs(prev_feat["end_bright"] - cand_feat["start_bright"])
+    bright_score = 1.0 - min(1.0, bright_diff / 80.0)
+    motion_diff = abs(prev_feat["motion"] - cand_feat["motion"])
+    motion_score = 1.0 - min(1.0, motion_diff / 25.0)
+    total = 0.6 * hist_score + 0.25 * bright_score + 0.15 * motion_score
+    return total, round(corr, 3), round(bright_diff, 1)
+
+
 # ---------------------------------------------------------------- 混剪
 
 
 def build_mashup(files, output, clip_len=DEFAULT_CLIP, target=DEFAULT_TARGET,
-                 order="sequential", intro=None, intro_file=None,
-                 with_audio=True, seed=None, workdir=None):
+                 order="smart", fade=DEFAULT_FADE, keep_audio=False,
+                 intro=None, intro_file=None, seed=None, workdir=None):
     """核心流程。返回报告 dict。
 
     files: 源视频路径列表（按顺序）。
     intro: 开头视频文件（取前 clip_len 秒当开头）；不给就用 files[0] 的前 clip_len 秒。
     intro_file: 现成剪好的开头 mp4（整段直接拼在最前面，不再切）。
+    order: smart（AI 接龙 + xfade）或 sequential（按顺序取片，硬切）。
+    fade: smart 时相邻碎片的交叉淡化秒数（默认 0.3）。
+    keep_audio: False（默认）输出无音轨；True 保留原声。
     """
     files = [str(f) for f in files if Path(f).is_file()]
     if not files:
@@ -134,16 +282,36 @@ def build_mashup(files, output, clip_len=DEFAULT_CLIP, target=DEFAULT_TARGET,
         raise ValueError(f"目标时长要在 {MIN_TARGET}~{MAX_TARGET} 秒之间")
     if clip_len < 0.5 or clip_len > 5:
         raise ValueError("碎片时长要在 0.5~5 秒之间")
+    if order not in ("smart", "sequential"):
+        raise ValueError("order 只能是 smart 或 sequential")
 
     workdir = Path(workdir) if workdir else Path(tempfile.mkdtemp(prefix="mashup-"))
     workdir.mkdir(parents=True, exist_ok=True)
     rng = random.Random(seed)
 
     report = {"sources": [], "intro": {}, "clips_used": [], "reused": 0,
-              "target": target, "clip_len": clip_len, "order": order}
+              "target": target, "clip_len": clip_len, "order": order,
+              "features": FEATURE_DESC,
+              "audio": "kept" if keep_audio else "muted (default, no audio track)",
+              "transitions": ({"type": "xfade", "duration": fade}
+                              if order == "smart" else {"type": "hard-cut"})}
 
-    # 1. 每个源视频切碎片
-    all_clips = []  # (源文件, 起始秒, 碎片路径)
+    # 1. 列出每个源视频的碎片 + 提特征（先不切，只在选中后才切，
+    #    不然 196 秒的长视频要切 98 片，全程得 7 分钟以上）
+    all_clips = []  # (源文件, 起始秒)
+    feats = {}  # (源文件, 起始秒) -> 特征 dict 或 None
+    cut_cache = {}  # (源文件, 起始秒) -> 已切好的碎片路径
+
+    def get_clip(key):
+        """选中后才切这片，带缓存；切失败抛错由调用方处理。"""
+        if key in cut_cache:
+            return cut_cache[key]
+        src, start = key
+        dest = workdir / f"clip_{len(cut_cache):03d}.mp4"
+        cut_clip(src, start, clip_len, dest, keep_audio)
+        cut_cache[key] = str(dest)
+        return str(dest)
+
     for src in files:
         dur, w, h = probe(src)
         if not dur:
@@ -151,19 +319,14 @@ def build_mashup(files, output, clip_len=DEFAULT_CLIP, target=DEFAULT_TARGET,
             report["sources"].append({"file": src, "ok": False, "error": "读不到时长"})
             continue
         n = int(dur // clip_len)
-        made = 0
         for i in range(n):
-            dest = workdir / f"clip_{len(all_clips):03d}.mp4"
-            try:
-                cut_clip(src, i * clip_len, clip_len, dest, with_audio)
-                all_clips.append((src, round(i * clip_len, 2), str(dest)))
-                made += 1
-            except Exception as e:  # noqa: BLE001 - 单片失败跳过该片
-                print(f"  [跳过] 碎片失败 {src}@{i * clip_len:.1f}s：{e}")
+            key = (src, round(i * clip_len, 2))
+            all_clips.append(key)
+            feats[key] = clip_features(src, i * clip_len, clip_len)
         report["sources"].append({"file": src, "duration": round(dur, 2),
                                   "resolution": f"{w}x{h}" if w else "?",
-                                  "clips": made, "ok": True})
-        print(f"  {Path(src).name}：{dur:.1f}s -> {made} 片")
+                                  "clips": n, "ok": True})
+        print(f"  {Path(src).name}：{dur:.1f}s -> {n} 片（已提特征）")
     if not all_clips:
         raise ValueError("所有源视频都没切出碎片")
 
@@ -172,42 +335,106 @@ def build_mashup(files, output, clip_len=DEFAULT_CLIP, target=DEFAULT_TARGET,
     if intro_file and Path(intro_file).is_file():
         idur, _, _ = probe(intro_file)
         timeline.append(str(intro_file))
+        intro_feat = clip_features(intro_file, 0, idur or clip_len)
+        intro_key = None
         report["intro"] = {"mode": "file", "file": str(intro_file),
                            "duration": round(idur or 0, 2)}
     else:
         intro_src = intro or files[0]
         idest = workdir / "intro.mp4"
-        cut_clip(intro_src, 0, clip_len, idest, with_audio)
+        cut_clip(intro_src, 0, clip_len, idest, keep_audio)
         timeline.append(str(idest))
+        intro_key = (str(intro_src), 0.0)
+        intro_feat = feats.get(intro_key) or clip_features(intro_src, 0, clip_len)
         report["intro"] = {"mode": "first_clip", "file": str(intro_src),
                            "duration": clip_len}
 
-    # 3. 拼碎片凑满目标时长（开头已占 clip_len 秒）
-    #    开头那片本身就是 all_clips[0]（intro 默认就是 files[0] 前 2 秒），
-    #    为避免开头重复出现两次，候选池跳过与开头同一源同一位置的片。
+    # 3. 选片
+    #    开头那片本身就是 all_clips 里 (intro_src, 0) 这一片，候选池跳过它，
+    #    避免开头重复出现两次。
     pool = list(all_clips)
-    intro_key = (str(intro or files[0]), 0.0)
-    pool = [c for c in pool if (c[0], c[1]) != intro_key]
+    if intro_key:
+        pool = [c for c in pool if c != intro_key]
     if not pool:
         pool = list(all_clips)
-    if order == "shuffle":
-        rng.shuffle(pool)
-    need = target - clip_len
-    n_need = math.ceil(need / clip_len)
-    picked, i = [], 0
-    while len(picked) < n_need:
-        if i >= len(pool):
-            i = 0  # 素材不够就循环复用
-            report["reused"] += 1
-        picked.append(pool[i])
-        i += 1
-    for src, start, path in picked:
-        timeline.append(path)
-        report["clips_used"].append({"source": Path(src).name, "start": start})
+
+    if order == "smart":
+        # 贪心接龙：每步选和上片尾帧最接得上的候选，同时保证每个源都出镜、
+        # 同一源不连续超过 MAX_SAME_SOURCE_RUN 片。
+        n_total = math.ceil((target - fade) / (clip_len - fade))
+        n_need = max(1, n_total - 1)  # 开头已占 1 片
+        picked = []  # (src, start, path, score, corr, bright_diff)
+        used_keys = set()
+        last_feat = intro_feat
+        last_src = report["intro"]["file"]
+        run = 1  # 当前源连续片数（开头算 1 片）
+        covered = {report["intro"]["file"]}
+        all_srcs = {c[0] for c in pool}
+        while len(picked) < n_need:
+            remaining_slots = n_need - len(picked)
+            uncovered = all_srcs - covered
+            cands = pool
+            if uncovered and remaining_slots <= len(uncovered):
+                # 剩下的位置刚够让没出镜的源各出 1 片，强制只从这些源里选
+                cands = [c for c in pool if c[0] in uncovered]
+            if not cands:
+                cands = pool
+            # 同一源连续超上限的先排除（除非没别的可选）
+            if run >= MAX_SAME_SOURCE_RUN:
+                alt = [c for c in cands if c[0] != last_src]
+                if alt:
+                    cands = alt
+            best, best_score = None, -1.0
+            for c in cands:
+                if c in used_keys and len(cands) > 1:
+                    continue
+                s, corr, bd = similarity(last_feat, feats.get(c))
+                s += rng.random() * 0.01  # 平局时随手一抖，seed 可复现
+                if c[0] == last_src:
+                    s -= 0.12  # 同源连续小扣分，鼓励换源
+                if s > best_score:
+                    best, best_score = c, s
+            if best is None:  # 候选池耗尽，允许复用
+                pool = [c for c in all_clips
+                        if intro_key is None or c != intro_key]
+                report["reused"] += 1
+                used_keys.clear()
+                continue
+            s, corr, bd = similarity(last_feat, feats.get(best))
+            picked.append((best[0], best[1], round(s, 3), corr, bd))
+            used_keys.add(best)
+            last_feat = feats.get(best) or last_feat
+            run = run + 1 if best[0] == last_src else 1
+            last_src = best[0]
+            covered.add(best[0])
+        for src, start, s, corr, bd in picked:
+            timeline.append(get_clip((src, start)))
+            report["clips_used"].append(
+                {"source": Path(src).name, "start": start, "score": s,
+                 "hist_corr": corr, "brightness_diff": bd,
+                 "reason": (f"接上片尾帧：画面相似度 {corr}、亮度差 {bd}，"
+                            f"综合分 {s}（满分 1.0）")})
+    else:
+        # sequential 老行为：按顺序取片，硬切
+        need = target - clip_len
+        n_need = math.ceil(need / clip_len)
+        picked, i = [], 0
+        while len(picked) < n_need:
+            if i >= len(pool):
+                i = 0
+                report["reused"] += 1
+            picked.append(pool[i])
+            i += 1
+        for src, start in picked:
+            timeline.append(get_clip((src, start)))
+            report["clips_used"].append({"source": Path(src).name, "start": start})
 
     # 4. 拼接；多出 target 的尾巴截掉
     merged = workdir / "merged.mp4"
-    concat_clips(timeline, merged)
+    if order == "smart":
+        xfade_concat(timeline, merged, clip_len, fade, keep_audio)
+    else:
+        concat_clips(timeline, merged)
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(
@@ -227,19 +454,23 @@ def build_mashup(files, output, clip_len=DEFAULT_CLIP, target=DEFAULT_TARGET,
 
 
 def main():
-    ap = argparse.ArgumentParser(description="抖音带货混剪：碎片 + 固定开头 -> 14~20 秒竖屏视频")
+    ap = argparse.ArgumentParser(description="抖音带货混剪：碎片 + AI 接龙 + 交叉淡化 -> 14~20 秒竖屏视频")
     ap.add_argument("--files", nargs="+", help="本地源视频文件（一个或多个）")
     ap.add_argument("--urls", help="每行一条链接的文本文件（先下载再混剪）")
     ap.add_argument("--output", default="output/final.mp4", help="成品路径（默认 output/final.mp4）")
     ap.add_argument("--clip", type=float, default=DEFAULT_CLIP, help="碎片时长秒（默认 2）")
     ap.add_argument("--target", type=float, default=DEFAULT_TARGET,
                     help="目标时长秒，14~20（默认 18）")
-    ap.add_argument("--order", choices=["sequential", "shuffle"],
-                    default="sequential", help="碎片顺序：顺序 / 随机（默认顺序）")
+    ap.add_argument("--order", choices=["smart", "sequential"],
+                    default="smart",
+                    help="选片：smart=AI 接龙+交叉淡化（默认）/ sequential=按顺序取片硬切")
+    ap.add_argument("--fade", type=float, default=DEFAULT_FADE,
+                    help="smart 时相邻碎片交叉淡化秒数（默认 0.3）")
+    ap.add_argument("--keep-audio", action="store_true",
+                    help="保留原声（默认输出无音轨）")
     ap.add_argument("--intro", help="开头视频文件（取前 clip 秒；不给就用第一个源视频的前 2 秒）")
     ap.add_argument("--intro-file", help="现成剪好的开头 mp4（整段直接拼最前面）")
-    ap.add_argument("--seed", type=int, default=None, help="随机种子（shuffle 时可复现）")
-    ap.add_argument("--no-audio", action="store_true", help="去掉原声（静音版）")
+    ap.add_argument("--seed", type=int, default=None, help="随机种子（平局时可复现）")
     ap.add_argument("--cookies", help="下载时用的 cookie 文件（见 download.py）")
     args = ap.parse_args()
 
@@ -262,11 +493,13 @@ def main():
     if args.target < MIN_TARGET or args.target > MAX_TARGET:
         ap.error(f"--target 要在 {MIN_TARGET}~{MAX_TARGET} 之间")
 
-    print(f"混剪 {len(files)} 个源视频：碎片 {args.clip}s / 目标 {args.target}s / {args.order}")
+    print(f"混剪 {len(files)} 个源视频：碎片 {args.clip}s / 目标 {args.target}s / {args.order}"
+          f"{' / 保留原声' if args.keep_audio else ' / 无原声'}")
     report = build_mashup(files, args.output, clip_len=args.clip,
-                          target=args.target, order=args.order,
+                          target=args.target, order=args.order, fade=args.fade,
+                          keep_audio=args.keep_audio,
                           intro=args.intro, intro_file=args.intro_file,
-                          with_audio=not args.no_audio, seed=args.seed)
+                          seed=args.seed)
     report["failed_downloads"] = [
         {"url": f["url"], "platform": f["platform"], "error": f["error"]}
         for f in failed_downloads]

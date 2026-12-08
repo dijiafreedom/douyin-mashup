@@ -15,10 +15,12 @@ python3 web_ui.py                 # 打开 http://localhost:8000
 或命令行：
 
 ```bash
-# 链接文件每行一条
+# 链接文件每行一条（默认 AI 接龙 + 交叉淡化，无原声）
 python3 mashup.py --urls urls.txt --output output/final.mp4
 # 本地视频直接混剪
-python3 mashup.py --files a.mp4 b.mp4 c.mp4 --target 18 --order shuffle
+python3 mashup.py --files a.mp4 b.mp4 c.mp4 --target 18
+# 想留原声 / 想按顺序硬切
+python3 mashup.py --files a.mp4 b.mp4 --keep-audio --order sequential
 # 只下载不混剪
 python3 download.py --urls urls.txt --out downloads/
 ```
@@ -29,14 +31,35 @@ python3 download.py --urls urls.txt --out downloads/
    `https://blog.deeptop.top/short_videos/api/sv.php?url=链接` 拿无水印直链，
    免登录、免安装。抖音、快手、小红书、B 站、微博、今日头条都能用。
    下载失败的链接会逐条报出来，不悄悄跳过。
-2. **切碎片**：每个源视频按 2 秒切（可配 0.5~5 秒），每片重编码统一成
-   1080x1920、30fps、H.264 + AAC。
+2. **切碎片 + 提特征**：每个源视频按 2 秒列出碎片（可配 0.5~5 秒），
+   每片提画面特征（首尾帧 HSV 颜色直方图 + 亮度 + 运动量）；
+   选中后才切那片、重编码统一成 1080x1920、30fps、H.264。
+   先提特征后切，196 秒的长视频也不用全切 98 片，省时间。
 3. **固定开头**：开头固定 2 秒，默认取第一个源视频的前 2 秒；
    也可以上传/指定一个开头视频。
-4. **拼接**：按顺序或随机拼碎片，凑满目标时长（默认 18 秒，可配 14~20 秒）。
-   素材不够就循环复用，并在报告里写明复用了几轮。
-5. **输出**：`output/final.mp4`（1080x1920）+ 同名 `.report.json`
-   （用了哪些源、哪些碎片、失败情况）。
+4. **AI 接龙选片（默认）**：贪心接龙，下一个碎片选和上一个碎片尾帧
+   最“接得上”的（画面相似、亮度接近、运动量不跳变），同时保证
+   每个源都出镜、同一个源不连续超过 2 片。报告里每步都写了为什么
+   选这片（画面相似度、亮度差、综合分）。也可以 `--order sequential`
+   按顺序取片、硬切（老行为）。
+5. **过渡 + 声音**：相邻碎片 0.3 秒交叉淡化（xfade），代替硬切；
+   默认输出没有原声音轨（声音无所谓），想留原声加 `--keep-audio`。
+   凑满目标时长（默认 18 秒，可配 14~20 秒），素材不够就循环复用，
+   并在报告里写明复用了几轮。
+6. **输出**：`output/final.mp4`（1080x1920）+ 同名 `.report.json`
+   （用了哪些源、哪些碎片、每步选片理由、失败情况）。
+
+## AI 接龙是怎么回事（局限要先说清）
+
+- 选片按画面特征接龙：HSV 颜色直方图 + 亮度 + 运动量，不是理解
+  语义的剪辑师——它接得上的是颜色亮度，不懂剧情和口播。
+  同一个产品不同视频之间，画面越像接得越顺；画面风格差太大的
+  素材，再怎么接也会有跳变感。
+- CLIP 这类视觉 embedding 没装（要装 torch，太重），实际用的是
+  上面这套轻量特征，报告里的 `features` 字段写明了这一点。
+  以后想上 CLIP 再换特征提取器，选片逻辑不用动。
+- 交叉淡化 0.3 秒能遮住大部分硬切感，但动作正好在交界处断掉
+  的情况只能缓解，不能完全消除。
 
 ## 各平台去水印结论（2026-12-08 实测）
 
@@ -73,6 +96,16 @@ python3 download.py --urls urls.txt --out downloads/
 - 端到端成品：`output/final_real.mp4`，18.02 秒、1080x1920、H.264、3.5 MB，
   用了 8 个 2 秒碎片（抖音 98 片 + 小红书 27 片里取的），无复用。
   全程约 7 分钟（主要是长视频切 125 片逐片重编码；短素材会快很多）。
+- **2026-12-08 修过一个真 bug**：`final_real.mp4` 的 8 个碎片全是同一条
+  抖音视频顺切下来的（快手那条下载失败、小红书一片没用上），用户一眼
+  看出来“找了 3 条一样的视频”。原因是顺序取片在第一个长视频上就把
+  18 秒取满了。已改成默认 AI 接龙选片 + 0.3 秒交叉淡化，并改成选中后
+  才切（全程从 7 分钟降到约 4.5 分钟）。
+- AI 接龙成品：`output/final_mixed.mp4`，18.07 秒、1080x1920、H.264、
+  10 MB，无音轨，11 片（开头 + 10 片），3 个源都有份——抖音 1 片
+  （开头也是抖音）、小红书 4 片、快手 5 片，无复用；选片理由逐条
+  写在 `output/final_mixed.report.json` 里（例：第一片接开头，
+  画面相似度 0.998、亮度差 0.3，综合分 0.996）。
 - 详细测试记录（含失败链接和报错原文）：
   `~/workspace/douyin-mashup-test/TEST_REPORT.md`
 
@@ -97,11 +130,12 @@ python3 download.py --urls urls.txt --out downloads/
 | 文件 | 干嘛的 |
 | --- | --- |
 | `download.py` | 去水印下载（调博客聚合接口 + HEVC 转码） |
-| `mashup.py` | 切碎片 + 固定开头 + 拼接（命令行入口） |
+| `mashup.py` | 提特征 + AI 接龙选片 + 固定开头 + 交叉淡化拼接（命令行入口） |
 | `web_ui.py` | 网页界面（贴链接、点生成、下载成品） |
 | `download_ytdlp_fallback.py` | yt-dlp 备选（默认关闭） |
 | `docs/TUTORIAL.md` | 新手教程 |
 
-依赖：ffmpeg / ffprobe（必须），Python 3.10+，requests。
+依赖：ffmpeg / ffprobe（必须），Python 3.10+，requests、Pillow、numpy
+（后两个是 AI 接龙提特征用的，`pip install -r requirements.txt`）。
 致谢：去水印解析用用户自部署的开源项目
 [jiuhunwl/short_videos](https://github.com/jiuhunwl/short_videos)（MIT）。
