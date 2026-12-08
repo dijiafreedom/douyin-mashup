@@ -199,6 +199,7 @@ python3 mashup.py --files a.mp4 b.mp4 --remove-subtitles none
 | `mashup.py` | 提特征 + AI 接龙选片 + 固定开头 + 交叉淡化拼接 + 拼时去字幕（命令行入口） |
 | `web_ui.py` | 网页界面（贴链接、点生成、下载成品；粘贴后逐条显示卡片） |
 | `paste.html` | 手机贴链接助手（静态页，粘贴后逐条显示卡片，复制去 Actions） |
+| `summary.py` | Actions 跑完写 Summary（单独成文件，不用 workflow 里 heredoc，2026-12-08 两次运行就是 heredoc 结束标记缩进导致 Summary 步骤失败、上传被跳过） |
 | `download_ytdlp_fallback.py` | yt-dlp 备选（默认关闭） |
 | `.github/workflows/mashup-video.yml` | GitHub Actions：手机上点一下就能跑混剪（见上面“手机用法”） |
 | `docs/TUTORIAL.md` | 新手教程 |
