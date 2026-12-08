@@ -5,7 +5,27 @@
 给抖音视频带券项目用的自动工具：找好素材链接贴进来，点一下生成，
 成品就是能直接发抖音的 1080x1920 竖屏 mp4。
 
-## 怎么跑
+## 手机用法（不用电脑，GitHub 上跑）
+
+`.github/workflows/mashup-video.yml`，和 ai-video-auto 的出片 workflow
+一个做法：
+
+1. 手机打开 GitHub App（或浏览器上 github.com），进仓库
+   `dijiafreedom/douyin-mashup`。
+2. 点 **Actions** → **Mashup video** → **Run workflow**。
+3. 填表：**links** 里贴视频链接，一行一个（抖音/快手/小红书）；
+   目标时长默认 18（14~20 都行）；开头默认第一个视频前 2 秒，
+   想要固定开头就把开头模式改成 link 再贴开头链接；选片默认
+   AI 接龙；原声默认不保留。
+4. 点运行，等 3~5 分钟。跑完在那次运行页面的 **Artifacts**
+   里下载 `mashup-<编号>`，里面就是成品 mp4 + 报告 json，
+   直接发抖音。
+
+限制：视频号链接不支持（那条会失败，其他链接照常出片）；
+artifact 只保留 **7 天**，记得及时下载；跑一次约 3~5 分钟，
+公开仓库不花钱。
+
+## 怎么跑（电脑）
 
 ```bash
 pip install -r requirements.txt   # 只要 requests；yt-dlp 是备选，不装也行
@@ -133,6 +153,7 @@ python3 download.py --urls urls.txt --out downloads/
 | `mashup.py` | 提特征 + AI 接龙选片 + 固定开头 + 交叉淡化拼接（命令行入口） |
 | `web_ui.py` | 网页界面（贴链接、点生成、下载成品） |
 | `download_ytdlp_fallback.py` | yt-dlp 备选（默认关闭） |
+| `.github/workflows/mashup-video.yml` | GitHub Actions：手机上点一下就能跑混剪（见上面“手机用法”） |
 | `docs/TUTORIAL.md` | 新手教程 |
 
 依赖：ffmpeg / ffprobe（必须），Python 3.10+，requests、Pillow、numpy
