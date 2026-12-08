@@ -321,12 +321,49 @@ def similarity(prev_feat, cand_feat):
 # ---------------------------------------------------------------- 混剪
 
 
+def prepare_shared(files, clip_len=DEFAULT_CLIP, workdir=None):
+    """批量出片共用的一次性准备：列出所有碎片 + 提特征，只做一次。
+
+    多条成片如果每条都重新提特征，10 条素材要提 3 遍，时间翻倍还
+    超 Actions 时限。所以批量时先提一次特征、切过的碎片进缓存，
+    后面每条成片只选片 + 拼，不管出几条，特征提取只跑一遍。
+    返回 shared dict：all_clips / feats / cut_cache / workdir / sources。
+    """
+    files = [str(f) for f in files if Path(f).is_file()]
+    if not files:
+        raise ValueError("没有可用的源视频文件")
+    workdir = Path(workdir) if workdir else Path(tempfile.mkdtemp(prefix="mashup-"))
+    workdir.mkdir(parents=True, exist_ok=True)
+    shared = {"files": files, "workdir": workdir, "all_clips": [],
+              "feats": {}, "cut_cache": {}, "sources": [],
+              "intro_processed": None}
+    for src in files:
+        dur, w, h = probe(src)
+        if not dur:
+            print(f"  [跳过] 读不到时长：{src}")
+            shared["sources"].append({"file": src, "ok": False, "error": "读不到时长"})
+            continue
+        n = int(dur // clip_len)
+        for i in range(n):
+            key = (src, round(i * clip_len, 2))
+            shared["all_clips"].append(key)
+            shared["feats"][key] = clip_features(src, i * clip_len, clip_len)
+        shared["sources"].append({"file": src, "duration": round(dur, 2),
+                                  "resolution": f"{w}x{h}" if w else "?",
+                                  "clips": n, "ok": True})
+        print(f"  {Path(src).name}：{dur:.1f}s -> {n} 片（已提特征）")
+    if not shared["all_clips"]:
+        raise ValueError("所有源视频都没切出碎片")
+    return shared
+
+
 def build_mashup(files, output, clip_len=DEFAULT_CLIP, target=DEFAULT_TARGET,
                  order="smart", fade=DEFAULT_FADE, keep_audio=False,
                  intro=None, intro_file=None, seed=None, workdir=None,
                  subtitle_mode=DEFAULT_SUBTITLE_MODE,
-                 subtitle_ratio=DEFAULT_SUBTITLE_RATIO):
-    """核心流程。返回报告 dict。
+                 subtitle_ratio=DEFAULT_SUBTITLE_RATIO,
+                 variant=0, shared=None, used_penalty=None):
+    """核心流程：出一条成片。返回报告 dict。
 
     files: 源视频路径列表（按顺序）。
     intro: 开头视频文件（取前 clip_len 秒当开头）；不给就用 files[0] 的前 clip_len 秒。
@@ -340,6 +377,11 @@ def build_mashup(files, output, clip_len=DEFAULT_CLIP, target=DEFAULT_TARGET,
       切片时就去字幕，所有碎片 + 开头都走同一套滤镜，成品全程没字幕。
       注意：只去底部硬字幕；字幕在画面中间/顶部、或字幕区超过底部 13%
       的，裁不干净，改用 blur 或调大 subtitle_ratio。
+    variant / shared / used_penalty：批量出片时用。shared 是 prepare_shared()
+      做好的特征 + 切片缓存，多条成片共用，不重复提特征；used_penalty
+      是前面几条成片用过的碎片计数，选片时给用过的扣分（每用过一次
+      扣 0.18），所以后面几条会尽量用没用过的碎片，组合就不一样；
+      variant 是第几条（0 起），seed 不同时每条的随机抖动也不同。
     """
     files = [str(f) for f in files if Path(f).is_file()]
     if not files:
@@ -354,13 +396,24 @@ def build_mashup(files, output, clip_len=DEFAULT_CLIP, target=DEFAULT_TARGET,
         raise ValueError(f"去字幕模式只能是 {SUBTITLE_MODES}")
     if not (0 < subtitle_ratio < 0.4):
         raise ValueError("字幕区比例要在 0~0.4 之间")
+    if used_penalty is None:
+        used_penalty = {}
 
-    workdir = Path(workdir) if workdir else Path(tempfile.mkdtemp(prefix="mashup-"))
-    workdir.mkdir(parents=True, exist_ok=True)
-    rng = random.Random(seed)
+    # 批量时特征只提一次：shared 没给就现做，给了就直接用
+    if shared is None:
+        shared = prepare_shared(files, clip_len, workdir)
+    workdir = Path(shared["workdir"])
+    all_clips = shared["all_clips"]
+    feats = shared["feats"]
+    cut_cache = shared["cut_cache"]
+    files = shared["files"]
+    # 每条成片的随机种子不同（seed 没给就按 variant 随机，保证条条不一样）
+    eff_seed = (seed + variant * 7919) if seed is not None else None
+    rng = random.Random(eff_seed)
 
-    report = {"sources": [], "intro": {}, "clips_used": [], "reused": 0,
+    report = {"sources": shared["sources"], "intro": {}, "clips_used": [], "reused": 0,
               "target": target, "clip_len": clip_len, "order": order,
+              "variant": variant,
               "features": FEATURE_DESC,
               "audio": "kept" if keep_audio else "muted (default, no audio track)",
               "subtitles": ({"mode": subtitle_mode, "zone": "bottom",
@@ -374,14 +427,9 @@ def build_mashup(files, output, clip_len=DEFAULT_CLIP, target=DEFAULT_TARGET,
               "transitions": ({"type": "xfade", "duration": fade}
                               if order == "smart" else {"type": "hard-cut"})}
 
-    # 1. 列出每个源视频的碎片 + 提特征（先不切，只在选中后才切，
-    #    不然 196 秒的长视频要切 98 片，全程得 7 分钟以上）
-    all_clips = []  # (源文件, 起始秒)
-    feats = {}  # (源文件, 起始秒) -> 特征 dict 或 None
-    cut_cache = {}  # (源文件, 起始秒) -> 已切好的碎片路径
-
     def get_clip(key):
-        """选中后才切这片，带缓存；切失败抛错由调用方处理。"""
+        """选中后才切这片，带缓存（批量时多条成片共用同一缓存，
+        同一片只切一次）；切失败抛错由调用方处理。"""
         if key in cut_cache:
             return cut_cache[key]
         src, start = key
@@ -391,32 +439,19 @@ def build_mashup(files, output, clip_len=DEFAULT_CLIP, target=DEFAULT_TARGET,
         cut_cache[key] = str(dest)
         return str(dest)
 
-    for src in files:
-        dur, w, h = probe(src)
-        if not dur:
-            print(f"  [跳过] 读不到时长：{src}")
-            report["sources"].append({"file": src, "ok": False, "error": "读不到时长"})
-            continue
-        n = int(dur // clip_len)
-        for i in range(n):
-            key = (src, round(i * clip_len, 2))
-            all_clips.append(key)
-            feats[key] = clip_features(src, i * clip_len, clip_len)
-        report["sources"].append({"file": src, "duration": round(dur, 2),
-                                  "resolution": f"{w}x{h}" if w else "?",
-                                  "clips": n, "ok": True})
-        print(f"  {Path(src).name}：{dur:.1f}s -> {n} 片（已提特征）")
-    if not all_clips:
-        raise ValueError("所有源视频都没切出碎片")
-
     # 2. 开头：intro_file 整段用；否则取 intro 或 files[0] 的前 clip_len 秒
     timeline = []
     if intro_file and Path(intro_file).is_file():
         idur, _, _ = probe(intro_file)
-        # 现成开头也要去字幕：先处理一遍再拼，不直接用原文件
-        intro_processed = workdir / "intro_file_processed.mp4"
-        process_whole_file(intro_file, intro_processed,
-                           subtitle_mode, subtitle_ratio, keep_audio)
+        # 现成开头也要去字幕：先处理一遍再拼，不直接用原文件；
+        # 批量时只处理一次，后面几条直接复用
+        if shared.get("intro_processed") and Path(shared["intro_processed"]).is_file():
+            intro_processed = shared["intro_processed"]
+        else:
+            intro_processed = str(workdir / "intro_file_processed.mp4")
+            process_whole_file(intro_file, intro_processed,
+                               subtitle_mode, subtitle_ratio, keep_audio)
+            shared["intro_processed"] = intro_processed
         timeline.append(str(intro_processed))
         intro_feat = clip_features(intro_file, 0, idur or clip_len)
         intro_key = None
@@ -476,6 +511,9 @@ def build_mashup(files, output, clip_len=DEFAULT_CLIP, target=DEFAULT_TARGET,
                 s += rng.random() * 0.01  # 平局时随手一抖，seed 可复现
                 if c[0] == last_src:
                     s -= 0.12  # 同源连续小扣分，鼓励换源
+                # 批量去重：前面几条成片用过的碎片扣分（每用过一次扣 0.18，
+                # 最多扣 3 次），后面几条就尽量用没用过的碎片，组合才不一样
+                s -= 0.18 * min(used_penalty.get(c, 0), 3)
                 if s > best_score:
                     best, best_score = c, s
             if best is None:  # 候选池耗尽，允许复用
@@ -493,16 +531,18 @@ def build_mashup(files, output, clip_len=DEFAULT_CLIP, target=DEFAULT_TARGET,
             covered.add(best[0])
         for src, start, s, corr, bd in picked:
             timeline.append(get_clip((src, start)))
+            used_penalty[(src, start)] = used_penalty.get((src, start), 0) + 1
             report["clips_used"].append(
                 {"source": Path(src).name, "start": start, "score": s,
                  "hist_corr": corr, "brightness_diff": bd,
                  "reason": (f"接上片尾帧：画面相似度 {corr}、亮度差 {bd}，"
                             f"综合分 {s}（满分 1.0）")})
     else:
-        # sequential 老行为：按顺序取片，硬切
+        # sequential 老行为：按顺序取片，硬切；批量时每条从不同位置起，
+        # 不然几条会一模一样
         need = target - clip_len
         n_need = math.ceil(need / clip_len)
-        picked, i = [], 0
+        picked, i = [], (variant * n_need) % max(1, len(pool))
         while len(picked) < n_need:
             if i >= len(pool):
                 i = 0
@@ -511,6 +551,7 @@ def build_mashup(files, output, clip_len=DEFAULT_CLIP, target=DEFAULT_TARGET,
             i += 1
         for src, start in picked:
             timeline.append(get_clip((src, start)))
+            used_penalty[(src, start)] = used_penalty.get((src, start), 0) + 1
             report["clips_used"].append({"source": Path(src).name, "start": start})
 
     # 4. 拼接；多出 target 的尾巴截掉
@@ -532,6 +573,43 @@ def build_mashup(files, output, clip_len=DEFAULT_CLIP, target=DEFAULT_TARGET,
                         "resolution": f"{w}x{h}" if w else "?",
                         "size_kb": output.stat().st_size // 1024}
     return report
+
+
+def build_batch(files, output, count=1, **kwargs):
+    """批量出片：同一批素材，一次出 count 条不同组合的成片。
+
+    output 是成品路径模板：count=1 时就是它本身（output/final.mp4）；
+    count>1 时在同目录下出 final_1.mp4、final_2.mp4……，报告同名 .report.json。
+    特征只提一次、切过的碎片只切一次，所以出 3 条比单条重复跑 3 次
+    快得多；每条之间用 used_penalty 去重 + 不同 seed，组合不一样。
+    返回 reports 列表（每条一份报告）。count 超过组合数时碎片会复用，
+    报告里 reused 会写明；素材太少还硬要很多条，条条会越来越像，
+    建议 count <= 碎片总数 / 每条碎片数。
+    """
+    if count < 1 or count > 10:
+        raise ValueError("批量条数要在 1~10 之间")
+    if count == 1:
+        return [build_mashup(files, output, **kwargs)]
+    out_path = Path(output)
+    stem, suffix = out_path.stem, out_path.suffix or ".mp4"
+    shared = prepare_shared(files, kwargs.get("clip_len", DEFAULT_CLIP),
+                            kwargs.get("workdir"))
+    used_penalty = {}
+    reports = []
+    for v in range(count):
+        dest = out_path.parent / f"{stem}_{v + 1}{suffix}"
+        print(f"\n-- 第 {v + 1}/{count} 条 --")
+        rep = build_mashup(files, dest, variant=v, shared=shared,
+                           used_penalty=used_penalty, **kwargs)
+        # 不同条之间重复了多少片（和前面所有条比），写进报告方便核对
+        prev = set()
+        for r in reports:
+            prev |= {(c["source"], c["start"]) for c in r["clips_used"]}
+        cur = {(c["source"], c["start"]) for c in rep["clips_used"]}
+        rep["overlap_with_previous"] = {
+            "shared_clips": len(cur & prev), "total_clips": len(cur)}
+        reports.append(rep)
+    return reports
 
 
 # ---------------------------------------------------------------- CLI
@@ -562,6 +640,10 @@ def main():
     ap.add_argument("--intro", help="开头视频文件（取前 clip 秒；不给就用第一个源视频的前 2 秒）")
     ap.add_argument("--intro-file", help="现成剪好的开头 mp4（整段直接拼最前面）")
     ap.add_argument("--seed", type=int, default=None, help="随机种子（平局时可复现）")
+    ap.add_argument("--count", type=int, default=1,
+                    help="一次出几条成片（1~10，默认 1）：同一批素材，特征只提一次，"
+                         "每条用不同组合拼，--output 是模板，count>1 时出 "
+                         "final_1.mp4、final_2.mp4……")
     ap.add_argument("--cookies", help="下载时用的 cookie 文件（见 download.py）")
     args = ap.parse_args()
 
@@ -588,27 +670,35 @@ def main():
     if args.target < MIN_TARGET or args.target > MAX_TARGET:
         ap.error(f"--target 要在 {MIN_TARGET}~{MAX_TARGET} 之间")
 
+    if args.count < 1 or args.count > 10:
+        ap.error("--count 要在 1~10 之间")
     sub_note = (f" / 去字幕 {args.remove_subtitles}（底部 {args.subtitle_ratio:.0%}）"
                 if args.remove_subtitles != "none" else " / 不去字幕")
     print(f"混剪 {len(files)} 个源视频：碎片 {args.clip}s / 目标 {args.target}s / {args.order}"
-          f"{' / 保留原声' if args.keep_audio else ' / 无原声'}{sub_note}")
-    report = build_mashup(files, args.output, clip_len=args.clip,
+          f"{' / 保留原声' if args.keep_audio else ' / 无原声'}{sub_note}"
+          f" / 一次出 {args.count} 条")
+    reports = build_batch(files, args.output, count=args.count,
+                          clip_len=args.clip,
                           target=args.target, order=args.order, fade=args.fade,
                           keep_audio=args.keep_audio,
                           intro=args.intro, intro_file=args.intro_file,
                           seed=args.seed,
                           subtitle_mode=args.remove_subtitles,
                           subtitle_ratio=args.subtitle_ratio)
-    report["failed_downloads"] = [
-        {"url": f["url"], "platform": f["platform"], "error": f["error"]}
-        for f in failed_downloads]
-    out = report["output"]
-    print(f"\n✓ 成品：{out['file']}（{out['duration']}s，{out['resolution']}，"
-          f"{out['size_kb']} KB），共 {len(report['clips_used'])} 个碎片"
-          f"{'，复用了 ' + str(report['reused']) + ' 轮' if report['reused'] else ''}")
-    rep_path = Path(args.output).with_suffix(".report.json")
-    rep_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"  报告：{rep_path}")
+    for report in reports:
+        report["failed_downloads"] = [
+            {"url": f["url"], "platform": f["platform"], "error": f["error"]}
+            for f in failed_downloads]
+        out = report["output"]
+        print(f"\n✓ 成品：{out['file']}（{out['duration']}s，{out['resolution']}，"
+              f"{out['size_kb']} KB），共 {len(report['clips_used'])} 个碎片"
+              f"{'，复用了 ' + str(report['reused']) + ' 轮' if report['reused'] else ''}"
+              + (f"，和前面条重合 {report['overlap_with_previous']['shared_clips']}/"
+                 f"{report['overlap_with_previous']['total_clips']} 片"
+                 if "overlap_with_previous" in report else ""))
+        rep_path = Path(out["file"]).with_suffix(".report.json")
+        rep_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"  报告：{rep_path}")
     if failed_downloads:
         sys.exit(2)  # 成品出了，但有链接没下下来，退出码 2 提醒
 
