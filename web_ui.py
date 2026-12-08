@@ -56,6 +56,10 @@ small{color:#888}
 <div><label>碎片时长（秒）</label><input type="number" name="clip" value="2" min="0.5" max="5" step="0.5"></div>
 <div><label>选片方式</label><select name="order"><option value="smart" selected>AI 接龙（推荐）</option><option value="sequential">按顺序硬切</option></select></div>
 </div>
+<div class="row">
+<div><label>一次出几条成片</label><input type="number" name="count" value="1" min="1" max="10" step="1"></div>
+</div>
+<small>一次出多条：同一批素材，特征只提一次，每条用不同组合拼（前面条用过的碎片后面扣分），出 final_1、final_2……；素材越多组合越多，条条越不一样。一次出 3 条大概比单条多花一倍时间。</small>
 <label>去字幕（拼的时候就去，不用事后修）</label>
 <select name="remove_subtitles">
 <option value="crop" selected>裁掉底部字幕（推荐，字幕彻底没了）</option>
@@ -96,7 +100,8 @@ f.addEventListener('submit',async e=>{
     const j=await (await fetch('/status?id='+d.job)).json();
     st.innerHTML=j.log||'处理中…';
     if(j.done){clearInterval(poll);go.disabled=false;go.textContent='开始生成';
-      if(j.output){st.innerHTML+=`\\n<a class="dl" href="/output/${j.output}">⬇ 下载成品 ${j.output}（${j.duration}s · ${j.resolution} · ${j.clips} 个碎片）</a>`;}
+      const outs=j.outputs&&j.outputs.length?j.outputs:(j.output?[{name:j.output,duration:j.duration,resolution:j.resolution,clips:j.clips}]:[]);
+      outs.forEach(o=>{st.innerHTML+=`\\n<a class="dl" href="/output/${o.name}">⬇ 下载成品 ${o.name}（${o.duration}s · ${o.resolution} · ${o.clips} 个碎片）</a>`;});
       if(j.failed&&j.failed.length){st.innerHTML+='\\n<span class="bad">下载失败的链接：\\n'+j.failed.map(x=>'• '+x.url+'\\n  '+x.error).join('\\n')+'</span>';}
     }
   },1500);
@@ -106,10 +111,11 @@ f.addEventListener('submit',async e=>{
 
 
 def run_job(job_id, urls, target, clip, order, keep_audio, intro_path,
-            subtitle_mode="crop", subtitle_ratio=0.13):
+            subtitle_mode="crop", subtitle_ratio=0.13, count=1):
     """后台跑：下载 -> 混剪 -> 写状态。"""
     log = []
-    JOBS[job_id] = {"done": False, "log": "", "output": None, "failed": []}
+    JOBS[job_id] = {"done": False, "log": "", "output": None, "outputs": [],
+                    "failed": []}
 
     def say(msg):
         log.append(msg)
@@ -117,7 +123,7 @@ def run_job(job_id, urls, target, clip, order, keep_audio, intro_path,
 
     try:
         from download import download_all
-        from mashup import build_mashup
+        from mashup import build_batch
         say(f"收到 {len(urls)} 条链接，开始下载…")
         ok_list, fail_list = download_all(urls, DL_DIR)
         JOBS[job_id]["failed"] = [
@@ -129,20 +135,30 @@ def run_job(job_id, urls, target, clip, order, keep_audio, intro_path,
             say("✗ 没有下载成功的视频，无法混剪")
             JOBS[job_id]["done"] = True
             return
-        say(f"下载成功 {len(files)} 条，开始切碎片、拼接…")
+        say(f"下载成功 {len(files)} 条，开始切碎片、拼接（一次出 {count} 条）…")
         out_name = f"final_{job_id[:8]}.mp4"
-        report = build_mashup(files, OUT_DIR / out_name, clip_len=clip,
-                              target=target, order=order,
+        reports = build_batch(files, OUT_DIR / out_name, count=count,
+                              clip_len=clip, target=target, order=order,
                               keep_audio=keep_audio, intro=intro_path,
                               subtitle_mode=subtitle_mode,
                               subtitle_ratio=subtitle_ratio)
-        o = report["output"]
-        say(f"✓ 成品：{o['duration']}s · {o['resolution']} · "
-            f"{o['size_kb']} KB · {len(report['clips_used'])} 个碎片"
-            + ("（复用了 %d 轮）" % report["reused"] if report["reused"] else ""))
-        JOBS[job_id].update({"output": out_name, "duration": o["duration"],
-                             "resolution": o["resolution"],
-                             "clips": len(report["clips_used"])})
+        outs = []
+        for i, report in enumerate(reports, 1):
+            o = report["output"]
+            name = Path(o["file"]).name
+            outs.append({"name": name, "duration": o["duration"],
+                         "resolution": o["resolution"],
+                         "clips": len(report["clips_used"])})
+            say(f"✓ 成品 {i}：{name}（{o['duration']}s · {o['resolution']} · "
+                f"{o['size_kb']} KB · {len(report['clips_used'])} 个碎片"
+                + ("（复用了 %d 轮）" % report["reused"] if report["reused"] else "")
+                + (f"，和前面条重合 {report['overlap_with_previous']['shared_clips']}/"
+                   f"{report['overlap_with_previous']['total_clips']} 片"
+                   if "overlap_with_previous" in report else "") + "）")
+        JOBS[job_id].update({"outputs": outs, "output": outs[0]["name"],
+                             "duration": outs[0]["duration"],
+                             "resolution": outs[0]["resolution"],
+                             "clips": outs[0]["clips"]})
     except Exception as e:  # noqa: BLE001 - 报错写进状态页，不炸服务
         say(f"✗ 失败：{e}")
     JOBS[job_id]["done"] = True
@@ -198,10 +214,12 @@ class Handler(BaseHTTPRequestHandler):
             target = float(form.getvalue("target") or 18)
             clip = float(form.getvalue("clip") or 2)
             subtitle_ratio = float(form.getvalue("subtitle_ratio") or 0.13)
+            count = int(form.getvalue("count") or 1)
         except ValueError:
             self._send(200, json.dumps({"error": "时长填数字"},
                                        ensure_ascii=False), "application/json")
             return
+        count = max(1, min(10, count))
         order = form.getvalue("order") or "smart"
         subtitle_mode = form.getvalue("remove_subtitles") or "crop"
         if subtitle_mode not in ("crop", "blur", "none"):
@@ -217,7 +235,7 @@ class Handler(BaseHTTPRequestHandler):
         job_id = uuid.uuid4().hex
         threading.Thread(target=run_job, args=(job_id, urls, target, clip,
                                                order, keep_audio, intro_path,
-                                               subtitle_mode, subtitle_ratio),
+                                               subtitle_mode, subtitle_ratio, count),
                          daemon=True).start()
         self._send(200, json.dumps({"job": job_id}, ensure_ascii=False),
                    "application/json")
