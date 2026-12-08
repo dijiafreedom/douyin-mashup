@@ -7,7 +7,7 @@
     不会加 PATH 就把 `ffmpeg.exe` 和 `ffprobe.exe` 拷到本工具目录里。
   - Mac：`brew install ffmpeg`
   - Linux：`sudo apt install ffmpeg`
-- Python 3.10 以上，装 requests：`pip install -r requirements.txt`
+- Python 3.10 以上，装依赖：`pip install -r requirements.txt`（requests、Pillow、numpy）
 - 检查：`ffmpeg -version` 能出版本号，`python3 mashup.py --help` 能出帮助。
 
 ## 2. 找素材链接
@@ -28,8 +28,10 @@ python3 web_ui.py
 1. 链接框里贴链接，每行一条。
 2. 目标时长默认 18 秒（抖音带券 14~20 秒都行，想短点改 14~16）。
 3. 碎片默认 2 秒，不用改。
-4. 顺序默认“按顺序”，想每次不一样选“随机”。
-5. 开头视频不传也行，默认用第一个素材的前 2 秒当开头；
+4. 选片默认“AI 接龙”：按画面相似度接片，交界处 0.3 秒交叉淡化，
+   不会一眼看出是同一条视频顺切的；想按顺序硬切再选“按顺序硬切”。
+5. 成品默认没有原声；想留原声勾上“保留原声”。
+6. 开头视频不传也行，默认用第一个素材的前 2 秒当开头；
    有固定开场白就传一个 mp4 当开头。
 6. 点“开始生成”，等一会，页面出现下载链接，点开就是成品。
 
@@ -41,8 +43,11 @@ python3 web_ui.py
 # 链接写进 urls.txt，每行一条
 python3 mashup.py --urls urls.txt --output output/final.mp4
 
-# 本地视频直接混剪（已经下好的素材）
-python3 mashup.py --files 素材1.mp4 素材2.mp4 --target 20 --order shuffle
+# 本地视频直接混剪（已经下好的素材，默认 AI 接龙 + 交叉淡化，无原声）
+python3 mashup.py --files 素材1.mp4 素材2.mp4 --target 20
+
+# 想留原声，或按顺序硬切（老行为）
+python3 mashup.py --files 素材1.mp4 素材2.mp4 --keep-audio --order sequential
 
 # 指定开头视频
 python3 mashup.py --files 素材1.mp4 素材2.mp4 --intro 开头.mp4
@@ -59,6 +64,8 @@ python3 download.py --urls urls.txt --out downloads/
 | 所有链接都失败 | 先看报错：是接口报错还是 403；接口报错等一会再试；403 换个时间再试 |
 | 视频号链接失败 | 视频号接口不支持，先用微信小程序 kg百宝箱下到手机，再用 `--files` 传本地文件 |
 | 成品里同一画面重复 | 素材总时长不够，工具循环复用了；多贴几条链接，或把目标时长改短（14 秒） |
+| 交界处还是感觉跳 | AI 接龙只看颜色亮度，不懂剧情口播；画面风格差太大的素材拼一起难免跳，换几条画面接近的素材再试 |
+| 成品没有声音 | 默认就是无原声（声音无所谓）；想留原声勾“保留原声”或加 `--keep-audio` |
 | 提示找不到 ffmpeg | ffmpeg 没装好或不在 PATH，见第 1 节 |
 | 生成到一半卡住 | 看终端报错；某片切失败会自动跳过该片，不会整单报废 |
 
