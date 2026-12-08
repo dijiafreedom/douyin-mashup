@@ -55,6 +55,14 @@ DEFAULT_TARGET = 18.0
 MIN_TARGET, MAX_TARGET = 14.0, 20.0
 DEFAULT_FADE = 0.3
 MAX_SAME_SOURCE_RUN = 2  # 同一个源连续出片上限
+# 去字幕（烧录在画面里的硬字幕，抖音/快手/小红书带货口播字幕一般在底部）
+# crop：裁掉底部字幕区再放大填满竖屏，字幕彻底没了，是默认做法；
+#   代价是底部约 13% 画面也没了，产品/价格如果正好在底部会被一起裁掉。
+# blur：底部字幕区打码模糊，画面构图全保留，但会留一条模糊带，看着不如裁掉干净。
+# none：不处理，保留原字幕。
+DEFAULT_SUBTITLE_MODE = "crop"
+DEFAULT_SUBTITLE_RATIO = 0.13  # 字幕区占画面高度的比例（底部）
+SUBTITLE_MODES = ("crop", "blur", "none")
 
 FEATURE_DESC = ("lightweight: HSV histogram(8x4x4) + brightness + motion; "
                 "CLIP not installed, no semantic understanding")
@@ -90,14 +98,40 @@ def has_audio(path):
         return False
 
 
-def cut_clip(src, start, duration, dest, with_audio=True):
+def subtitle_vf(mode="crop", ratio=DEFAULT_SUBTITLE_RATIO):
+    """去字幕的视频滤镜前缀，接在后面统一 scale/crop 成 1080x1920 之前。
+
+    crop：先裁掉底部 ratio 高度（字幕区），再放大填满。
+    blur：把底部 ratio 高度打码（split 上半 + 下半模糊再拼回），构图全保留。
+    none：不处理。
+    高度用 trunc(.../2)*2 取偶数，避免 yuv420p 报错。
+    """
+    if mode not in SUBTITLE_MODES:
+        raise ValueError(f"去字幕模式只能是 {SUBTITLE_MODES}")
+    if mode == "none":
+        return ""
+    keep_h = f"trunc(ih*(1-{ratio})/2)*2"
+    if mode == "crop":
+        return f"crop=iw:{keep_h}:0:0,"
+    # blur
+    return (f"split[a][b];[a]crop=iw:{keep_h}:0:0[top];"
+            f"[b]crop=iw:ih-{keep_h}:0:{keep_h},boxblur=20:5[bot];"
+            f"[top][bot]vstack,")
+
+
+def cut_clip(src, start, duration, dest, with_audio=True,
+             subtitle_mode=DEFAULT_SUBTITLE_MODE,
+             subtitle_ratio=DEFAULT_SUBTITLE_RATIO):
     """从 src 的 start 处切 duration 秒，统一重编码成竖屏 1080x1920。
 
+    切片时就去字幕（默认 crop 裁掉底部字幕区）：每个 2 秒碎片、开头片
+    都走同一套滤镜，所以成品里全程没字幕，不用事后单独修一遍。
     scale+pad 保证任意横/竖源都填满竖屏（不拉伸变形，多余裁掉）；
     默认不要原声（-an）；--keep-audio 时有音频就保留，没有就补一条
     静音 AAC，保证拼接不断。
     """
-    vf = (f"scale={W}:{H}:force_original_aspect_ratio=increase,"
+    vf = (subtitle_vf(subtitle_mode, subtitle_ratio) +
+          f"scale={W}:{H}:force_original_aspect_ratio=increase,"
           f"crop={W}:{H},setsar=1,fps={FPS}")
     if with_audio and has_audio(src):
         cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}",
@@ -122,6 +156,30 @@ def cut_clip(src, start, duration, dest, with_audio=True):
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     if proc.returncode != 0 or not Path(dest).exists():
         raise RuntimeError(f"切碎片失败 {src}@{start:.1f}s："
+                           f"{(proc.stderr or '').strip().splitlines()[-1:]}")
+
+
+def process_whole_file(src, dest, subtitle_mode=DEFAULT_SUBTITLE_MODE,
+                       subtitle_ratio=DEFAULT_SUBTITLE_RATIO,
+                       keep_audio=False):
+    """整段处理一个现成文件（主要给 --intro-file 用）：去字幕 + 统一成
+    1080x1920，不截时长。subtitle_mode=none 时直接流复制，不重编码。"""
+    if subtitle_mode == "none":
+        proc = subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", str(src), "-c", "copy", str(dest)],
+            capture_output=True, text=True, timeout=300)
+    else:
+        vf = (subtitle_vf(subtitle_mode, subtitle_ratio) +
+              f"scale={W}:{H}:force_original_aspect_ratio=increase,"
+              f"crop={W}:{H},setsar=1,fps={FPS}")
+        args = ["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vf", vf,
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                "-pix_fmt", "yuv420p"]
+        args += ["-c:a", "aac", "-b:a", "128k"] if keep_audio else ["-an"]
+        args.append(str(dest))
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=300)
+    if proc.returncode != 0 or not Path(dest).exists():
+        raise RuntimeError(f"处理开头文件失败 {src}："
                            f"{(proc.stderr or '').strip().splitlines()[-1:]}")
 
 
@@ -265,15 +323,23 @@ def similarity(prev_feat, cand_feat):
 
 def build_mashup(files, output, clip_len=DEFAULT_CLIP, target=DEFAULT_TARGET,
                  order="smart", fade=DEFAULT_FADE, keep_audio=False,
-                 intro=None, intro_file=None, seed=None, workdir=None):
+                 intro=None, intro_file=None, seed=None, workdir=None,
+                 subtitle_mode=DEFAULT_SUBTITLE_MODE,
+                 subtitle_ratio=DEFAULT_SUBTITLE_RATIO):
     """核心流程。返回报告 dict。
 
     files: 源视频路径列表（按顺序）。
     intro: 开头视频文件（取前 clip_len 秒当开头）；不给就用 files[0] 的前 clip_len 秒。
-    intro_file: 现成剪好的开头 mp4（整段直接拼在最前面，不再切）。
+    intro_file: 现成剪好的开头 mp4（整段直接拼在最前面，不再切，
+      但同样先过一遍去字幕处理）。
     order: smart（AI 接龙 + xfade）或 sequential（按顺序取片，硬切）。
     fade: smart 时相邻碎片的交叉淡化秒数（默认 0.3）。
     keep_audio: False（默认）输出无音轨；True 保留原声。
+    subtitle_mode: 去字幕模式，crop（默认，裁掉底部字幕区）/ blur（底部打码）
+      / none（不处理）。subtitle_ratio：字幕区占画面高度比例，默认 0.13。
+      切片时就去字幕，所有碎片 + 开头都走同一套滤镜，成品全程没字幕。
+      注意：只去底部硬字幕；字幕在画面中间/顶部、或字幕区超过底部 13%
+      的，裁不干净，改用 blur 或调大 subtitle_ratio。
     """
     files = [str(f) for f in files if Path(f).is_file()]
     if not files:
@@ -284,6 +350,10 @@ def build_mashup(files, output, clip_len=DEFAULT_CLIP, target=DEFAULT_TARGET,
         raise ValueError("碎片时长要在 0.5~5 秒之间")
     if order not in ("smart", "sequential"):
         raise ValueError("order 只能是 smart 或 sequential")
+    if subtitle_mode not in SUBTITLE_MODES:
+        raise ValueError(f"去字幕模式只能是 {SUBTITLE_MODES}")
+    if not (0 < subtitle_ratio < 0.4):
+        raise ValueError("字幕区比例要在 0~0.4 之间")
 
     workdir = Path(workdir) if workdir else Path(tempfile.mkdtemp(prefix="mashup-"))
     workdir.mkdir(parents=True, exist_ok=True)
@@ -293,6 +363,14 @@ def build_mashup(files, output, clip_len=DEFAULT_CLIP, target=DEFAULT_TARGET,
               "target": target, "clip_len": clip_len, "order": order,
               "features": FEATURE_DESC,
               "audio": "kept" if keep_audio else "muted (default, no audio track)",
+              "subtitles": ({"mode": subtitle_mode, "zone": "bottom",
+                             "height_ratio": subtitle_ratio,
+                             "note": ("cropped bottom 13% then scaled to fill"
+                                      if subtitle_mode == "crop" else
+                                      "blurred bottom zone" if subtitle_mode == "blur"
+                                      else "kept as-is")}
+                            if subtitle_mode != "none" else
+                            {"mode": "none", "note": "kept as-is"}),
               "transitions": ({"type": "xfade", "duration": fade}
                               if order == "smart" else {"type": "hard-cut"})}
 
@@ -308,7 +386,8 @@ def build_mashup(files, output, clip_len=DEFAULT_CLIP, target=DEFAULT_TARGET,
             return cut_cache[key]
         src, start = key
         dest = workdir / f"clip_{len(cut_cache):03d}.mp4"
-        cut_clip(src, start, clip_len, dest, keep_audio)
+        cut_clip(src, start, clip_len, dest, keep_audio,
+                 subtitle_mode, subtitle_ratio)
         cut_cache[key] = str(dest)
         return str(dest)
 
@@ -334,7 +413,11 @@ def build_mashup(files, output, clip_len=DEFAULT_CLIP, target=DEFAULT_TARGET,
     timeline = []
     if intro_file and Path(intro_file).is_file():
         idur, _, _ = probe(intro_file)
-        timeline.append(str(intro_file))
+        # 现成开头也要去字幕：先处理一遍再拼，不直接用原文件
+        intro_processed = workdir / "intro_file_processed.mp4"
+        process_whole_file(intro_file, intro_processed,
+                           subtitle_mode, subtitle_ratio, keep_audio)
+        timeline.append(str(intro_processed))
         intro_feat = clip_features(intro_file, 0, idur or clip_len)
         intro_key = None
         report["intro"] = {"mode": "file", "file": str(intro_file),
@@ -342,7 +425,8 @@ def build_mashup(files, output, clip_len=DEFAULT_CLIP, target=DEFAULT_TARGET,
     else:
         intro_src = intro or files[0]
         idest = workdir / "intro.mp4"
-        cut_clip(intro_src, 0, clip_len, idest, keep_audio)
+        cut_clip(intro_src, 0, clip_len, idest, keep_audio,
+                 subtitle_mode, subtitle_ratio)
         timeline.append(str(idest))
         intro_key = (str(intro_src), 0.0)
         intro_feat = feats.get(intro_key) or clip_features(intro_src, 0, clip_len)
@@ -468,6 +552,13 @@ def main():
                     help="smart 时相邻碎片交叉淡化秒数（默认 0.3）")
     ap.add_argument("--keep-audio", action="store_true",
                     help="保留原声（默认输出无音轨）")
+    ap.add_argument("--remove-subtitles", choices=list(SUBTITLE_MODES),
+                    default=DEFAULT_SUBTITLE_MODE,
+                    help="拼的时候去字幕：crop=裁掉底部字幕区（默认，字幕彻底没了）/ "
+                         "blur=底部字幕区打码 / none=不处理保留原字幕")
+    ap.add_argument("--subtitle-ratio", type=float, default=DEFAULT_SUBTITLE_RATIO,
+                    help="字幕区占画面高度比例（默认 0.13，即底部 13%%）；字幕很高就调大，"
+                         "比如 0.18；字幕很矮就调小，比如 0.08")
     ap.add_argument("--intro", help="开头视频文件（取前 clip 秒；不给就用第一个源视频的前 2 秒）")
     ap.add_argument("--intro-file", help="现成剪好的开头 mp4（整段直接拼最前面）")
     ap.add_argument("--seed", type=int, default=None, help="随机种子（平局时可复现）")
@@ -478,9 +569,11 @@ def main():
     failed_downloads = []
     if args.urls:
         from download import download_all
-        # 按任意空白切分：链接可以一行一个，也可以用空格隔开贴在一行
+        # 按任意空白 / 逗号 / 分号 / 竖线切分：链接可以一行一个，也可以用空格、
+        # 逗号隔开贴在一行（手机上 GitHub 输入框是单行，换行会被折成空格，
+        # 所以分隔符越宽越好认）；paste.html 里粘贴后会逐条显示成卡片再复制
         import re as _re
-        urls = [t for t in _re.split(r"\s+", Path(args.urls).read_text(encoding="utf-8"))
+        urls = [t for t in _re.split(r"[\s,;，；|]+", Path(args.urls).read_text(encoding="utf-8"))
                 if t.strip() and t.strip().startswith("http") and not t.strip().startswith("#")]
         print(f"下载 {len(urls)} 条链接…")
         ok_list, fail_list = download_all(urls, "downloads", cookies=args.cookies)
@@ -495,13 +588,17 @@ def main():
     if args.target < MIN_TARGET or args.target > MAX_TARGET:
         ap.error(f"--target 要在 {MIN_TARGET}~{MAX_TARGET} 之间")
 
+    sub_note = (f" / 去字幕 {args.remove_subtitles}（底部 {args.subtitle_ratio:.0%}）"
+                if args.remove_subtitles != "none" else " / 不去字幕")
     print(f"混剪 {len(files)} 个源视频：碎片 {args.clip}s / 目标 {args.target}s / {args.order}"
-          f"{' / 保留原声' if args.keep_audio else ' / 无原声'}")
+          f"{' / 保留原声' if args.keep_audio else ' / 无原声'}{sub_note}")
     report = build_mashup(files, args.output, clip_len=args.clip,
                           target=args.target, order=args.order, fade=args.fade,
                           keep_audio=args.keep_audio,
                           intro=args.intro, intro_file=args.intro_file,
-                          seed=args.seed)
+                          seed=args.seed,
+                          subtitle_mode=args.remove_subtitles,
+                          subtitle_ratio=args.subtitle_ratio)
     report["failed_downloads"] = [
         {"url": f["url"], "platform": f["platform"], "error": f["error"]}
         for f in failed_downloads]
