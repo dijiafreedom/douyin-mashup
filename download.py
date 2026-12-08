@@ -313,8 +313,10 @@ def main():
 
     urls = []
     if args.urls:
-        urls = [l.strip() for l in Path(args.urls).read_text(encoding="utf-8").splitlines()
-                if l.strip() and not l.strip().startswith("#")]
+        # 按任意空白切分：链接可以一行一个，也可以用空格隔开贴在一行
+        import re as _re
+        urls = [t for t in _re.split(r"\s+", Path(args.urls).read_text(encoding="utf-8"))
+                if t.strip() and t.strip().startswith("http") and not t.strip().startswith("#")]
     if args.url:
         urls.append(args.url)
     if not urls:
