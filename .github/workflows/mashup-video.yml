@@ -1,0 +1,153 @@
+# 手机上点一下，GitHub 就跑混剪：贴链接 → 出 14~20 秒竖屏视频，不用电脑。
+#
+# 触发方式（手机）：
+#   GitHub App / 网页 → Actions → Mashup video → Run workflow，
+#   贴视频链接（一行一个）、选目标时长，点运行，等几分钟，
+#   在这次运行的 Artifacts 里下载 mp4。
+#
+# 下载走用户博客上的 short_videos 聚合接口
+#   https://blog.deeptop.top/short_videos/api/sv.php?url=链接
+# 公开接口，免登录、不用 cookie、不花钱，Actions 机房能直接调。
+# 小红书原片 HEVC（H.265）下载后自动转 H.264，逻辑在 download.py 里，
+# workflow 里不用额外处理。
+#
+# 限制：
+#   - 视频号链接不支持（接口本身不支持），那条会报失败，其他链接照常出片。
+#   - artifact 只保留 7 天，跑完记得及时下载。
+#   - 公开仓库的 Actions 不花钱；免费账号每月 2000 分钟，
+#     跑一条 18 秒视频约 3~5 分钟。
+# 权限最小：只要 contents: read，不写仓库，不用任何 secret / token。
+name: Mashup video
+
+on:
+  workflow_dispatch:
+    inputs:
+      links:
+        description: '视频链接，一行一个（抖音/快手/小红书；视频号不支持）'
+        required: true
+        type: string
+      target:
+        description: '目标时长（秒，14~20，默认 18）'
+        required: false
+        default: '18'
+        type: string
+      intro_mode:
+        description: '开头模式'
+        required: false
+        default: 'first'
+        type: choice
+        options:
+          - first
+          - link
+      intro_url:
+        description: '开头视频链接（开头模式选 link 时用，取它的前 2 秒；留空则用第一个视频前 2 秒）'
+        required: false
+        default: ''
+        type: string
+      order:
+        description: '选片模式（smart=AI 接龙+交叉淡化，默认；sequential=按顺序硬切）'
+        required: false
+        default: 'smart'
+        type: choice
+        options:
+          - smart
+          - sequential
+      keep_audio:
+        description: '保留原声（默认不保留，输出无音轨）'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mashup-video-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mashup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          ffmpeg -version | head -1
+
+      - name: Install Python deps
+        run: pip install -r requirements.txt
+
+      - name: Write links file
+        env:
+          LINKS: ${{ inputs.links }}
+        run: |
+          printf '%s\n' "$LINKS" > urls.txt
+          grep -v '^#' urls.txt | grep -v '^[[:space:]]*$' > urls_clean.txt || true
+          mv urls_clean.txt urls.txt
+          echo "收到 $(wc -l < urls.txt) 条链接："
+          cat urls.txt
+
+      - name: Download intro video (only when intro_mode is link)
+        if: ${{ inputs.intro_mode == 'link' && inputs.intro_url != '' }}
+        env:
+          INTRO_URL: ${{ inputs.intro_url }}
+        run: |
+          python3 download.py "$INTRO_URL" --out intro_downloads || echo "::warning::开头视频下载失败，改用第一个素材的前 2 秒当开头"
+          ls intro_downloads/*.mp4 2>/dev/null | head -1 > intro_path.txt || true
+
+      - name: Mashup video
+        env:
+          KEEP_AUDIO: ${{ inputs.keep_audio }}
+        run: |
+          set +e
+          INTRO_ARG=""
+          if [ -s intro_path.txt ]; then
+            INTRO_ARG="--intro $(cat intro_path.txt)"
+          fi
+          AUDIO_ARG=""
+          if [ "$KEEP_AUDIO" = "true" ]; then
+            AUDIO_ARG="--keep-audio"
+          fi
+          python3 mashup.py --urls urls.txt --output output/final.mp4 \
+            --target "${{ inputs.target }}" \
+            --order "${{ inputs.order }}" \
+            $INTRO_ARG $AUDIO_ARG
+          rc=$?
+          set -e
+          # mashup.py 退出码 2 = 成品出了，但有链接下载失败（已记在报告里）；
+          # 只有成品文件真的没出来才算失败。
+          if [ $rc -eq 2 ]; then
+            echo "::warning::有链接下载失败，成品已出，详见 output/final.report.json"
+          elif [ $rc -ne 0 ]; then
+            echo "::error::混剪失败（退出码 $rc）"
+            exit $rc
+          fi
+          test -f output/final.mp4 || { echo "::error::没有生成 output/final.mp4"; exit 1; }
+          ls -lh output/
+
+      - name: Write job summary
+        if: always()
+        run: |
+          if [ -f output/final.report.json ]; then
+            python3 -c "import json; r=json.load(open('output/final.report.json')); print(f\"成品：{r['output']['file']}（{r['output']['duration']}s，{r['output']['resolution']}，{r['output']['size_kb']} KB），{len(r['clips_used'])} 个碎片\" + ('，复用了 ' + str(r['reused']) + ' 轮' if r.get('reused') else '')); [print('失败链接：', f['url'], f['error']) for f in r.get('failed_downloads', [])]" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "没有生成 output/final.report.json，混剪步骤失败。" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload video
+        uses: actions/upload-artifact@v4
+        with:
+          name: mashup-${{ github.run_number }}
+          path: output/
+          retention-days: 7
+          if-no-files-found: error
