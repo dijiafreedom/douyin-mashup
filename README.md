@@ -13,13 +13,27 @@
 1. 手机打开 GitHub App（或浏览器上 github.com），进仓库
    `dijiafreedom/douyin-mashup`。
 2. 点 **Actions** → **Mashup video** → **Run workflow**。
-3. 填表：**links** 里贴视频链接，一行一个（抖音/快手/小红书）；
+3. 填表：**links** 里贴视频链接（抖音/快手/小红书）；
    目标时长默认 18（14~20 都行）；开头默认第一个视频前 2 秒，
    想要固定开头就把开头模式改成 link 再贴开头链接；选片默认
-   AI 接龙；原声默认不保留。
+   AI 接龙；原声默认不保留；**去字幕默认裁掉底部**，不想去就选 none。
 4. 点运行，等 3~5 分钟。跑完在那次运行页面的 **Artifacts**
    里下载 `mashup-<编号>`，里面就是成品 mp4 + 报告 json，
-   直接发抖音。
+   直接发抖音。运行页面的 Summary 里会逐条编号列出收到的链接，
+   可以再核对一次条数对不对。
+
+### 手机上贴链接糊成一团怎么办
+
+GitHub App 里 Actions 那个输入框是单行的，几条链接贴进去换行会被
+折成空格，看不出哪条是哪条，分界感很差。程序这边已经扛住了：
+链接按空白、逗号、分号、竖线都切分，糊成一行也能认出几条。
+
+想在贴之前就看清楚，用仓库里的 **`paste.html`**（手机浏览器打开，
+GitHub Pages 开了就能直接用，没开就把文件下到手机浏览器打开）：
+贴进去后每条链接立刻显示成一张独立卡片，带编号和平台（抖音/快手/
+小红书），重复的会标出来，数卡片就知道贴了几条；确认无误点
+“复制去 Actions”，再贴进 links 栏就行。网页版 `web_ui.py` 里也
+一样：粘贴后链接框下面会实时逐条显示卡片。
 
 限制：视频号链接不支持（那条会失败，其他链接照常出片）；
 artifact 只保留 **7 天**，记得及时下载；跑一次约 3~5 分钟，
@@ -43,6 +57,14 @@ python3 mashup.py --files a.mp4 b.mp4 c.mp4 --target 18
 python3 mashup.py --files a.mp4 b.mp4 --keep-audio --order sequential
 # 只下载不混剪
 python3 download.py --urls urls.txt --out downloads/
+# 拼的时候去字幕（默认就是裁掉底部，不用加参数）
+python3 mashup.py --files a.mp4 b.mp4 --target 18
+# 字幕在底部但很高：裁掉底部 18%
+python3 mashup.py --files a.mp4 b.mp4 --remove-subtitles crop --subtitle-ratio 0.18
+# 产品/价格在底部，不能裁：改打码
+python3 mashup.py --files a.mp4 b.mp4 --remove-subtitles blur
+# 不想去字幕
+python3 mashup.py --files a.mp4 b.mp4 --remove-subtitles none
 ```
 
 ## 流水线干了什么
@@ -62,7 +84,15 @@ python3 download.py --urls urls.txt --out downloads/
    每个源都出镜、同一个源不连续超过 2 片。报告里每步都写了为什么
    选这片（画面相似度、亮度差、综合分）。也可以 `--order sequential`
    按顺序取片、硬切（老行为）。
-5. **过渡 + 声音**：相邻碎片 0.3 秒交叉淡化（xfade），代替硬切；
+5. **去字幕（拼的时候就去）**：默认 `crop`，每个 2 秒碎片和开头片
+   切片时就裁掉底部 13%（口播硬字幕一般在那），再放大填满 1080x1920，
+   所以成品全程没字幕，不用事后单独修一遍。`blur` 是底部打码，
+   画面全保留但留一条模糊带；`none` 是不处理。字幕很高就调大
+   `--subtitle-ratio`（比如 0.18），字幕很矮就调小（比如 0.08）。
+   诚实说：只去底部硬字幕；字幕在画面中间/顶部、或超过底部 13%
+   的，裁不干净；产品/价格正好在底部的会被一起裁掉，那种改选 blur。
+   AI 修复补全（把字幕区画出来）太重，GitHub 免费机跑不动，没做。
+6. **过渡 + 声音**：相邻碎片 0.3 秒交叉淡化（xfade），代替硬切；
    默认输出没有原声音轨（声音无所谓），想留原声加 `--keep-audio`。
    凑满目标时长（默认 18 秒，可配 14~20 秒），素材不够就循环复用，
    并在报告里写明复用了几轮。
@@ -150,8 +180,9 @@ python3 download.py --urls urls.txt --out downloads/
 | 文件 | 干嘛的 |
 | --- | --- |
 | `download.py` | 去水印下载（调博客聚合接口 + HEVC 转码） |
-| `mashup.py` | 提特征 + AI 接龙选片 + 固定开头 + 交叉淡化拼接（命令行入口） |
-| `web_ui.py` | 网页界面（贴链接、点生成、下载成品） |
+| `mashup.py` | 提特征 + AI 接龙选片 + 固定开头 + 交叉淡化拼接 + 拼时去字幕（命令行入口） |
+| `web_ui.py` | 网页界面（贴链接、点生成、下载成品；粘贴后逐条显示卡片） |
+| `paste.html` | 手机贴链接助手（静态页，粘贴后逐条显示卡片，复制去 Actions） |
 | `download_ytdlp_fallback.py` | yt-dlp 备选（默认关闭） |
 | `.github/workflows/mashup-video.yml` | GitHub Actions：手机上点一下就能跑混剪（见上面“手机用法”） |
 | `docs/TUTORIAL.md` | 新手教程 |
