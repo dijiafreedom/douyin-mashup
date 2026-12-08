@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>贴链接助手 · 抖音带券混剪</title>
+<style>
+*{box-sizing:border-box} body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;background:#111;color:#eee;padding:16px;max-width:640px;margin:0 auto}
+h1{font-size:20px;margin:8px 0 4px} p.sub{color:#999;font-size:13px;margin:0 0 16px;line-height:1.6}
+label{display:block;font-size:14px;margin:14px 0 6px;color:#ccc}
+textarea{width:100%;height:130px;background:#222;border:1px solid #444;color:#eee;border-radius:8px;padding:10px;font-size:14px;resize:vertical}
+.card{background:#222;border:1px solid #444;border-radius:10px;padding:10px 12px;margin-top:8px;font-size:13px;word-break:break-all;line-height:1.5}
+.card b{color:#fe2c55}.card .bad{color:#f87171}.card .dup{color:#fbbf24}
+button{width:100%;background:#fe2c55;color:#fff;border:0;border-radius:10px;padding:14px;font-size:16px;margin-top:12px;cursor:pointer}
+button.ghost{background:#222;border:1px solid #444;color:#eee}
+button:disabled{background:#555}
+#count{color:#999;font-size:13px;margin-top:10px}
+#msg{margin-top:10px;font-size:14px;color:#4ade80;min-height:20px}
+small{color:#888;line-height:1.6;display:block;margin-top:12px}
+</style></head><body>
+<h1>🔗 贴链接助手</h1>
+<p class="sub">手机上 GitHub Actions 那个输入框是单行的，几条链接贴进去会糊成一团、看不出分界。<br>先贴到这里：每条链接会立刻显示成一张独立卡片，带编号和平台，数卡片就知道贴了几条。确认无误后点复制，再贴进 Actions 里跑。</p>
+<label>把视频链接全贴进来（一行一个、空格隔开、逗号隔开都行）</label>
+<textarea id="in" placeholder="https://v.douyin.com/xxxx/&#10;https://www.xiaohongshu.com/explore/xxx"></textarea>
+<div id="count"></div>
+<div id="cards"></div>
+<button id="copySpace">复制去 Actions（空格隔开）</button>
+<button id="copyLines" class="ghost">复制一行一个（电脑上用）</button>
+<button id="clear" class="ghost">清空</button>
+<div id="msg"></div>
+<small>用法：GitHub App → douyin-mashup → Actions → Mashup video → Run workflow → links 那栏粘贴上面复制的内容 → 运行。跑完后运行页面的 Summary 里也会逐条列出收到的链接，可以再核对一次。<br>去字幕默认开着：拼的时候裁掉底部 13% 字幕区，不想去就在 Actions 里把去字幕选 none。</small>
+<script>
+const el=document.getElementById('in'),cards=document.getElementById('cards'),count=document.getElementById('count'),msg=document.getElementById('msg');
+function plat(u){if(u.includes('douyin'))return '抖音';if(u.includes('kuaishou'))return '快手';if(u.includes('xiaohongshu'))return '小红书';if(u.includes('weixin')||u.includes('channels'))return '视频号';if(u.includes('bilibili'))return 'B站';return '未知平台';}
+function parts(){return el.value.split(/[\s,;，；|]+/).filter(s=>s.trim());}
+function render(){
+  const p=parts();
+  count.textContent=p.length?('已识别 '+p.length+' 条链接'):'';
+  const seen={};
+  cards.innerHTML=p.map((u,i)=>{
+    const ok=u.startsWith('http');
+    const dup=seen[u]?true:false; seen[u]=1;
+    return '<div class="card"><b>'+(i+1)+' · '+plat(u)+'</b>'+(dup?' <span class="dup">⚠ 和前面重复了</span>':'')+'<br>'+u.replace(/</g,'&lt;')+(ok?'':'<br><span class="bad">这条不是链接，检查一下</span>')+'</div>';
+  }).join('');
+}
+el.addEventListener('input',render); el.addEventListener('paste',()=>setTimeout(render,50));
+async function copy(text,okMsg){
+  try{await navigator.clipboard.writeText(text);msg.textContent=okMsg;}
+  catch(e){const t=document.createElement('textarea');t.value=text;document.body.appendChild(t);t.select();document.execCommand('copy');t.remove();msg.textContent=okMsg+'（已用备用方式复制）';}
+}
+document.getElementById('copySpace').onclick=()=>{const p=parts().filter(u=>u.startsWith('http'));if(!p.length){msg.textContent='先贴链接';return;}copy(p.join(' '),'已复制 '+p.length+' 条，空格隔开，直接贴进 Actions 的 links 栏就行');};
+document.getElementById('copyLines').onclick=()=>{const p=parts().filter(u=>u.startsWith('http'));if(!p.length){msg.textContent='先贴链接';return;}copy(p.join('\n'),'已复制 '+p.length+' 条，一行一个');};
+document.getElementById('clear').onclick=()=>{el.value='';render();msg.textContent='';};
+render();
+</script></body></html>
