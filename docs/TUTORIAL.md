@@ -17,7 +17,29 @@
 3. 小红书链接里带一串 `xsec_token`，不用删，直接贴。
 4. 一次多贴几条（建议 3~5 条，每条 10 秒以上），素材越多拼出来越不重复。
 
-## 3. 网页版：贴链接，点生成
+## 3. 手机用法：GitHub Actions 跑，不用电脑
+
+电脑不在手边时，直接用手机让 GitHub 跑：
+
+1. 手机打开 GitHub App（或浏览器上 github.com），进仓库
+   `dijiafreedom/douyin-mashup`。
+2. 点 **Actions** → **Mashup video** → **Run workflow**。
+3. 填表：
+   - **links**：贴视频链接，一行一个（抖音/快手/小红书；视频号不支持）。
+   - **target**：目标时长，默认 18，14~20 都行。
+   - **intro_mode**：开头模式，默认 `first`（第一个视频前 2 秒）；
+     有固定开头就选 `link`，再在 **intro_url** 里贴开头视频链接。
+   - **order**：选片模式，默认 `smart`（AI 接龙+交叉淡化）。
+   - **keep_audio**：默认不勾（无原声）；想留原声再勾。
+4. 点 **Run workflow**，等 3~5 分钟。
+5. 回到这次运行的页面，往下翻到 **Artifacts**，下载
+   `mashup-<编号>`，里面就是成品 mp4 + 报告 json。
+
+注意两点：视频号链接跑不了（那条会失败，其他链接照常出片）；
+artifact 只保留 **7 天**，跑完记得及时下载，过期就得重跑。
+一次运行约 3~5 分钟，公开仓库不花钱。
+
+## 4. 网页版：贴链接，点生成
 
 ```bash
 python3 web_ui.py
@@ -37,7 +59,7 @@ python3 web_ui.py
 
 成品在 `output/final_xxxx.mp4`，1080x1920 竖屏，直接发抖音。
 
-## 4. 命令行版
+## 5. 命令行版
 
 ```bash
 # 链接写进 urls.txt，每行一条
@@ -56,7 +78,7 @@ python3 mashup.py --files 素材1.mp4 素材2.mp4 --intro 开头.mp4
 python3 download.py --urls urls.txt --out downloads/
 ```
 
-## 5. 出问题怎么办
+## 6. 出问题怎么办
 
 | 现象 | 怎么办 |
 | --- | --- |
@@ -68,8 +90,9 @@ python3 download.py --urls urls.txt --out downloads/
 | 成品没有声音 | 默认就是无原声（声音无所谓）；想留原声勾“保留原声”或加 `--keep-audio` |
 | 提示找不到 ffmpeg | ffmpeg 没装好或不在 PATH，见第 1 节 |
 | 生成到一半卡住 | 看终端报错；某片切失败会自动跳过该片，不会整单报废 |
+| GitHub Actions 跑完没产物 | 点进那次运行看 mashup 作业的日志：红字那步就是原因；artifact 超过 7 天会被删，过期只能重跑 |
 
-## 6. 小提醒
+## 7. 小提醒
 
 - 混剪素材注意版权和平台规则：只用自己有权的素材，或已获授权的；
   搬运别人视频直接发有被判搬运、限流的风险。
