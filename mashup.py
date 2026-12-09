@@ -14,7 +14,9 @@
      下一个碎片选和上一个碎片尾帧最“接得上”的（画面相似、亮度
      接近、运动量不跳变），同时保证每个源都出镜、同一个源不连续
      出超过 2 片。也可以 --order sequential（老行为，按顺序取片，
-     硬切）。素材不够时循环复用碎片，并在报告里写明复用了几片。
+     硬切）。单条素材不够时循环复用碎片，报告里写明复用了几片；
+     批量时先算池子上限：池子里的碎片不够出 count 条不重合的，就只
+     出能不重合的条数，报告里写明少出了几条、还要再贴几条链接。
   4. 交界处加过渡（smart 才有）：相邻碎片 0.3 秒交叉淡化（xfade），
      代替硬切；默认输出没有原声音轨（用户说声音无所谓），
      --keep-audio 可保留原声。
@@ -458,15 +460,26 @@ def build_mashup(files, output, clip_len=DEFAULT_CLIP, target=DEFAULT_TARGET,
         report["intro"] = {"mode": "file", "file": str(intro_file),
                            "duration": round(idur or 0, 2)}
     else:
-        intro_src = intro or files[0]
-        idest = workdir / "intro.mp4"
-        cut_clip(intro_src, 0, clip_len, idest, keep_audio,
+        # 批量时开头也要轮换：每条用不同的源开头（第 1 条用源 1 的 0 秒，
+        # 第 2 条用源 2 的 0 秒，第 3 条用源 1 的第 2 片……），
+        # 否则几条成片开头永远是同一片（run #7 的 3 条就全是抖音 @2s）。
+        # 显式 --intro 时按用户指定的来，不轮换。
+        if intro:
+            intro_src, intro_start = intro, 0.0
+        else:
+            n_src = len(files)
+            intro_src = files[variant % n_src]
+            intro_start = (variant // n_src) * clip_len
+            if (str(intro_src), round(intro_start, 2)) not in all_clips:
+                intro_src, intro_start = files[0], 0.0
+        idest = workdir / f"intro_{variant}.mp4"
+        cut_clip(intro_src, intro_start, clip_len, idest, keep_audio,
                  subtitle_mode, subtitle_ratio)
         timeline.append(str(idest))
-        intro_key = (str(intro_src), 0.0)
-        intro_feat = feats.get(intro_key) or clip_features(intro_src, 0, clip_len)
+        intro_key = (str(intro_src), round(intro_start, 2))
+        intro_feat = feats.get(intro_key) or clip_features(intro_src, intro_start, clip_len)
         report["intro"] = {"mode": "first_clip", "file": str(intro_src),
-                           "duration": clip_len}
+                           "start": intro_start, "duration": clip_len}
 
     # 3. 选片
     #    开头那片本身就是 all_clips 里 (intro_src, 0) 这一片，候选池跳过它，
@@ -498,6 +511,13 @@ def build_mashup(files, output, clip_len=DEFAULT_CLIP, target=DEFAULT_TARGET,
                 cands = [c for c in pool if c[0] in uncovered]
             if not cands:
                 cands = pool
+            # 批量去重（硬规则）：前面几条用过的碎片，只要剩下没用过的
+            # 还够填满剩余位置，就直接不考虑用过的——只靠以前的软扣分
+            # （每用过一次扣 0.18）挡不住相似度高的片，run #7 的 3 条
+            # 就是这么重合的。没用过的不够了才允许复用。
+            unused = [c for c in cands if used_penalty.get(c, 0) == 0]
+            if len(unused) >= remaining_slots:
+                cands = unused
             # 同一源连续超上限的先排除（除非没别的可选）
             if run >= MAX_SAME_SOURCE_RUN:
                 alt = [c for c in cands if c[0] != last_src]
@@ -594,6 +614,37 @@ def build_batch(files, output, count=1, **kwargs):
     stem, suffix = out_path.stem, out_path.suffix or ".mp4"
     shared = prepare_shared(files, kwargs.get("clip_len", DEFAULT_CLIP),
                             kwargs.get("workdir"))
+    # 素材池上限（run #7 的教训）：池子里一共才 N 片碎片，每条成片要
+    # M 片（开头 1 片 + 正文），不重合最多只能出 N//M 条。以前不管
+    # 池子多小都硬出 count 条，结果条条是同一批片段换顺序。
+    # 现在直接限产：只出能不重合的条数，少出的在报告和控制台里明说
+    # 原因 + 要加多少链接才能出满。
+    clip_len = kwargs.get("clip_len", DEFAULT_CLIP)
+    target = kwargs.get("target", DEFAULT_TARGET)
+    fade = kwargs.get("fade", DEFAULT_FADE)
+    order = kwargs.get("order", "smart")
+    if order == "smart":
+        need_per_video = math.ceil((target - fade) / (clip_len - fade))
+    else:
+        need_per_video = math.ceil(target / clip_len)
+    total_clips = len(shared["all_clips"])
+    max_distinct = max(1, total_clips // need_per_video)
+    pool_warning = None
+    if count > max_distinct:
+        pool_warning = {
+            "requested_count": count, "delivered_count": max_distinct,
+            "pool_clips": total_clips, "clips_per_video": need_per_video,
+            "max_distinct_videos": max_distinct,
+            "reason": (f"素材池只有 {total_clips} 片，每条要 {need_per_video} 片，"
+                       f"不重合最多出 {max_distinct} 条；要出 {count} 条不重合的，"
+                       f"至少再贴 {math.ceil((count * need_per_video - total_clips) / max(1, total_clips // max(1, len(shared['files']))))} 条能正常下载的链接"
+                       f"（按每条约 {total_clips // max(1, len(shared['files']))} 片算）"),
+        }
+        print(f"\n⚠ 素材不够出 {count} 条不重合的：池子 {total_clips} 片，"
+              f"每条要 {need_per_video} 片，最多 {max_distinct} 条不重合，"
+              f"这次只出 {max_distinct} 条，多的那几条本来也只会是同一批"
+              f"片段换顺序。想出满 {count} 条，再贴几条能正常下载的链接。")
+        count = max_distinct
     used_penalty = {}
     reports = []
     for v in range(count):
@@ -601,6 +652,8 @@ def build_batch(files, output, count=1, **kwargs):
         print(f"\n-- 第 {v + 1}/{count} 条 --")
         rep = build_mashup(files, dest, variant=v, shared=shared,
                            used_penalty=used_penalty, **kwargs)
+        if pool_warning:
+            rep["pool_warning"] = pool_warning
         # 不同条之间重复了多少片（和前面所有条比），写进报告方便核对
         prev = set()
         for r in reports:
